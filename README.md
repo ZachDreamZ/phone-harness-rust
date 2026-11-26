@@ -57,6 +57,8 @@ It is a native Rust rewrite of the original Python `universal-phone-harness`. Th
 
 ## Install
 
+crates.io: `cargo install phone_harness_rust`.
+
 Prebuilt binary: copy `target/release/phone_harness_rust.exe` somewhere stable, then register it with your MCP client.
 
 OpenCode global config — `~/.config/opencode/opencode.json`:
