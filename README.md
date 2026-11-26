@@ -2,7 +2,7 @@
 
 <img src="assets/banner.png" alt="Phone Harness banner" width="100%">
 
-<img src="assets/logo.png" alt="Phone Harness logo" width="140">
+<img src="assets/logo.svg" alt="Phone Harness logo" width="140">
 
 # PHONE HARNESS
 
