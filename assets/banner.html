@@ -1,0 +1,22 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+*{box-sizing:border-box}html,body{margin:0;padding:0;width:1000px;height:700px;overflow:hidden;background:#05070d}
+.stage{position:relative;width:1000px;height:700px;background:radial-gradient(circle at 22% 50%,rgba(255,45,149,.2),transparent 42%),radial-gradient(circle at 82% 45%,rgba(0,229,255,.18),transparent 45%),#05070d}
+.grid{position:absolute;inset:0;opacity:.3;background-image:linear-gradient(rgba(0,229,255,.22) 1px,transparent 1px),linear-gradient(90deg,rgba(0,229,255,.22) 1px,transparent 1px);background-size:40px 40px;transform:perspective(500px) rotateX(58deg) scale(1.5);transform-origin:center bottom}
+.scan{position:absolute;inset:0;opacity:.18;background:repeating-linear-gradient(0deg,transparent 0 3px,rgba(0,0,0,.55) 4px 5px)}
+.glowline{position:absolute;left:0;right:0;top:350px;height:2px;background:linear-gradient(90deg,transparent,#00e5ff 18%,#ff2d95 82%,transparent);box-shadow:0 0 26px #00e5ff,0 0 60px #ff2d95}
+.phone{position:absolute;left:94px;top:146px;width:144px;height:257px;border:3px solid #00e5ff;border-radius:20px;box-shadow:0 0 30px rgba(0,229,255,.65),inset 0 0 35px rgba(0,229,255,.12);background:rgba(3,12,20,.75)}
+.phone:before{content:"";position:absolute;top:10px;left:50%;transform:translateX(-50%);width:44px;height:4px;border-radius:6px;background:#ff2d95;box-shadow:0 0 14px #ff2d95}
+.screen{position:absolute;inset:22px 11px 16px;border:1px solid rgba(0,229,255,.45);border-radius:6px;display:flex;flex-direction:column;justify-content:center;padding:10px;color:#00e5ff;font-family:ui-monospace,monospace;font-size:14px;text-shadow:0 0 10px #00e5ff}
+.screen span{opacity:.55;font-size:10px;letter-spacing:2px}
+.wire{position:absolute;left:238px;top:350px;width:300px;height:2px;background:linear-gradient(90deg,#00e5ff,#ff2d95);box-shadow:0 0 18px #ff2d95}
+.wire:after{content:"";position:absolute;right:-7px;top:-6px;border-left:14px solid #ff2d95;border-top:7px solid transparent;border-bottom:7px solid transparent;filter:drop-shadow(0 0 8px #ff2d95)}
+.prompt{position:absolute;left:562px;top:238px;font-family:ui-monospace,monospace;color:#00e5ff;font-size:27px;text-shadow:0 0 18px #00e5ff}
+.cursor{display:inline-block;width:13px;height:24px;background:#ff2d95;margin-left:6px;box-shadow:0 0 20px #ff2d95;vertical-align:-4px}
+.title{position:absolute;left:562px;top:336px;font-family:ui-monospace,monospace;font-weight:800;font-size:52px;letter-spacing:2px;color:#e8fbff;text-shadow:0 0 12px #00e5ff,0 0 42px rgba(0,229,255,.5)}
+.title em{font-style:normal;color:#ff2d95;text-shadow:0 0 16px #ff2d95,0 0 50px rgba(255,45,149,.5)}
+.sub{position:absolute;left:566px;top:452px;font-family:ui-monospace,monospace;font-size:15px;letter-spacing:3px;color:#7de9ff;opacity:.85}
+.meta{position:absolute;right:38px;bottom:47px;font-family:ui-monospace,monospace;font-size:12px;letter-spacing:2px;color:#ff2d95;text-shadow:0 0 12px #ff2d95}
+</style></head><body><div class="stage"><div class="grid"></div><div class="scan"></div><div class="glowline"></div>
+<div class="phone"><div class="screen"><span>ADB // DEVICE</span>root@android:~$</div></div><div class="wire"></div>
+<div class="prompt">&gt;_<div class="cursor"></div></div><div class="title">PHONE<em>.</em>HARNESS</div>
+<div class="sub">40 TOOLS / RUST / MCP</div><div class="meta">ACCESSIBILITY FIRST // GENERATION GATED</div></div></body></html>

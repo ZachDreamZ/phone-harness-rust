@@ -1,0 +1,14 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+*{box-sizing:border-box}html,body{margin:0;padding:0;width:1000px;height:700px;overflow:hidden;background:#05070d}
+body{display:flex;align-items:center;justify-content:center}
+#logo{position:relative;width:512px;height:512px;background:radial-gradient(circle at 50% 45%,rgba(0,229,255,.16),transparent 55%),radial-gradient(circle at 50% 60%,rgba(255,45,149,.14),transparent 60%),#05070d;display:flex;align-items:center;justify-content:center;overflow:hidden}
+.grid{position:absolute;inset:0;opacity:.26;background-image:linear-gradient(rgba(0,229,255,.3) 1px,transparent 1px),linear-gradient(90deg,rgba(0,229,255,.3) 1px,transparent 1px);background-size:32px 32px;transform:perspective(400px) rotateX(60deg) scale(1.4);transform-origin:center bottom}
+.device{position:relative;width:170px;height:276px;border:6px solid #00e5ff;border-radius:30px;box-shadow:0 0 34px rgba(0,229,255,.7),inset 0 0 30px rgba(0,229,255,.14)}
+.notch{position:absolute;top:14px;left:50%;transform:translateX(-50%);width:52px;height:5px;border-radius:6px;background:#ff2d95;box-shadow:0 0 16px #ff2d95}
+.inner{position:absolute;inset:34px 16px 22px;border:2px solid rgba(255,45,149,.75);border-radius:10px;display:flex;align-items:center;justify-content:center;font-family:ui-monospace,monospace;font-size:48px;font-weight:800;color:#e8fbff;text-shadow:0 0 18px #00e5ff}
+.inner b{color:#ff2d95;text-shadow:0 0 20px #ff2d95}
+.bar{position:absolute;left:-64px;top:138px;width:64px;height:3px;background:linear-gradient(90deg,transparent,#00e5ff);box-shadow:0 0 14px #00e5ff}
+.bar.right{left:auto;right:-64px;background:linear-gradient(90deg,#ff2d95,transparent);box-shadow:0 0 14px #ff2d95}
+</style></head><body><div id="logo"><div class="grid"></div>
+<div class="device"><div class="notch"></div><div class="inner">&gt;_<b>_</b></div><div class="bar"></div><div class="bar right"></div></div>
+</div></body></html>

@@ -1,0 +1,1439 @@
+use regex::Regex;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::schemars::JsonSchema;
+use rmcp::transport::stdio;
+use rmcp::model::{CallToolResult, ContentBlock};
+use rmcp::ErrorData as McpError;
+use rmcp::{tool, tool_router, ServiceExt};
+use base64::Engine;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use std::collections::{HashSet, VecDeque};
+use std::thread::{self, JoinHandle};
+
+const ADB: &str = r"D:\platform-tools\adb.exe";
+
+#[derive(Clone, Debug)]
+struct Element {
+    text: String,
+    desc: String,
+    class: String,
+    bounds: (i32, i32, i32, i32),
+    clickable: bool,
+    editable: bool,
+    focusable: bool,
+    checked: bool,
+    scrollable: bool,
+}
+
+struct InnerState {
+    serial: String,
+    generation: AtomicU64,
+    elements: Mutex<Vec<Element>>,
+    action_count: AtomicU64,
+    latencies: Mutex<Vec<u64>>,
+    recording_path: Mutex<Option<String>>,
+    trace_steps: Mutex<Vec<Value>>,
+    screen_stop: Mutex<Option<Arc<AtomicBool>>>,
+    screen_dir: Mutex<Option<String>>,
+    screen_fps: Mutex<f64>,
+    screen_output: Mutex<Option<String>>,
+    screen_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+#[derive(Clone)]
+struct PhoneHarness {
+    inner: Arc<InnerState>,
+}
+
+fn unescape_xml(value: &str) -> String {
+    let numeric = Regex::new(r"&#(\d+);").unwrap();
+    let decoded = numeric.replace_all(value, |captures: &regex::Captures| {
+        let code = captures.get(1).unwrap().as_str().parse::<u32>().unwrap_or(0);
+        char::from_u32(code).map(|ch| ch.to_string()).unwrap_or_default()
+    });
+    decoded
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+impl PhoneHarness {
+    fn new() -> Self {
+        let serial = Self::detect_serial();
+        Self {
+            inner: Arc::new(InnerState {
+                serial,
+                generation: AtomicU64::new(0),
+                elements: Mutex::new(Vec::new()),
+                action_count: AtomicU64::new(0),
+                latencies: Mutex::new(Vec::new()),
+                recording_path: Mutex::new(None),
+                trace_steps: Mutex::new(Vec::new()),
+                screen_stop: Mutex::new(None),
+                screen_dir: Mutex::new(None),
+                screen_fps: Mutex::new(4.0),
+                screen_output: Mutex::new(None),
+                screen_handle: Mutex::new(None),
+            }),
+        }
+    }
+
+    fn adb_bytes(&self, args: &[&str]) -> Result<Vec<u8>, String> {
+        let mut cmd = Command::new(ADB);
+        if !self.inner.serial.is_empty() {
+            cmd.arg("-s").arg(&self.inner.serial);
+        }
+        cmd.args(args);
+        let out = cmd.output().map_err(|e| format!("adb spawn failed: {}", e))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        Ok(out.stdout)
+    }
+
+    fn record_action(&self, action: &str, latency_ms: u64) {
+        self.inner.action_count.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut times) = self.inner.latencies.lock() {
+            times.push(latency_ms);
+        }
+        if let Ok(path) = self.inner.recording_path.lock() {
+            if path.is_some() {
+                if let Ok(mut steps) = self.inner.trace_steps.lock() {
+                    steps.push(json!({
+                        "action": action,
+                        "latency_ms": latency_ms,
+                        "generation": self.inner.generation.load(Ordering::SeqCst)
+                    }));
+                }
+            }
+        }
+    }
+
+    fn detect_serial() -> String {
+        let output = Command::new(ADB).arg("devices").arg("-l").output();
+        if let Ok(out) = output {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with("List of devices") || line.starts_with("* daemon") {
+                    continue;
+                }
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 2 && parts[1] == "device" {
+                    return parts[0].to_string();
+                }
+            }
+        }
+        String::new()
+    }
+
+    fn adb(&self, args: &[&str]) -> Result<String, String> {
+        let mut cmd = Command::new(ADB);
+        if !self.inner.serial.is_empty() {
+            cmd.arg("-s").arg(&self.inner.serial);
+        }
+        cmd.args(args);
+        let out = cmd.output().map_err(|e| format!("adb spawn failed: {}", e))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                format!("adb command failed: {:?}", args)
+            } else {
+                err
+            });
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    }
+
+    fn shell(&self, command: &str) -> Result<String, String> {
+        self.adb(&["shell", command])
+    }
+
+    fn dump_xml(&self) -> Result<String, String> {
+        let _ = self.shell("uiautomator dump /sdcard/oc_dump.xml")?;
+        self.shell("cat /sdcard/oc_dump.xml")
+    }
+
+    fn parse_nodes(&self, xml: &str) -> Vec<Element> {
+        let attr_re = Regex::new(r#"([a-zA-Z_-]+)="([^"]*)""#).unwrap();
+        let bounds_re = Regex::new(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]").unwrap();
+        let mut nodes = Vec::new();
+        for chunk in xml.split("<node ").skip(1) {
+            let end = chunk.find('>').unwrap_or(chunk.len());
+            let header = &chunk[..end];
+            let mut attrs = std::collections::HashMap::new();
+            for cap in attr_re.captures_iter(header) {
+                attrs.insert(
+                    cap.get(1).map(|m| m.as_str()).unwrap_or("").to_string(),
+                    unescape_xml(cap.get(2).map(|m| m.as_str()).unwrap_or("")),
+                );
+            }
+            let bounds = attrs
+                .get("bounds")
+                .and_then(|b| bounds_re.captures(b))
+                .map(|c| {
+                    (
+                        c.get(1).unwrap().as_str().parse::<i32>().unwrap_or(0),
+                        c.get(2).unwrap().as_str().parse::<i32>().unwrap_or(0),
+                        c.get(3).unwrap().as_str().parse::<i32>().unwrap_or(0),
+                        c.get(4).unwrap().as_str().parse::<i32>().unwrap_or(0),
+                    )
+                })
+                .unwrap_or((0, 0, 0, 0));
+            nodes.push(Element {
+                text: attrs.get("text").cloned().unwrap_or_default(),
+                desc: attrs.get("content-desc").cloned().unwrap_or_default(),
+                class: attrs
+                    .get("class")
+                    .cloned()
+                    .unwrap_or_else(|| "View".to_string()),
+                bounds,
+                clickable: attrs.get("clickable").map(|v| v == "true").unwrap_or(false),
+                editable: attrs.get("editable").map(|v| v == "true").unwrap_or(false),
+                focusable: attrs.get("focusable").map(|v| v == "true").unwrap_or(false),
+                checked: attrs.get("checked").map(|v| v == "true").unwrap_or(false),
+                scrollable: attrs.get("scrollable").map(|v| v == "true").unwrap_or(false),
+            });
+        }
+        nodes
+    }
+
+    fn compact_dom(&self, nodes: &[Element], interactive_only: bool) -> String {
+        let mut lines = Vec::new();
+        for (idx, node) in nodes.iter().enumerate() {
+            if interactive_only
+                && !(node.clickable || node.editable || node.focusable || node.scrollable)
+            {
+                continue;
+            }
+            let label = if !node.text.is_empty() {
+                node.text.clone()
+            } else if !node.desc.is_empty() {
+                node.desc.clone()
+            } else {
+                String::new()
+            };
+            let mut flags = Vec::new();
+            if node.clickable {
+                flags.push("clickable");
+            }
+            if node.editable {
+                flags.push("editable");
+            }
+            if node.focusable {
+                flags.push("focusable");
+            }
+            if node.checked {
+                flags.push("checked");
+            }
+            if node.scrollable {
+                flags.push("scrollable");
+            }
+            let (x1, y1, x2, y2) = node.bounds;
+            lines.push(format!(
+                "[{}] {} \"{}\" {{{},{},{},{}}} [{}]",
+                idx + 1,
+                node.class.rsplit('.').next().unwrap_or(&node.class),
+                label.replace('\n', " "),
+                x1,
+                y1,
+                x2,
+                y2,
+                flags.join(", ")
+            ));
+        }
+        lines.join("\n")
+    }
+
+    fn foreground_package(&self) -> String {
+        match self.shell("dumpsys window | grep mCurrentFocus") {
+            Ok(text) => {
+                let re = Regex::new(r"u0\s+([^\s/]+)/").unwrap();
+                re.captures(&text)
+                    .map(|c| c.get(1).unwrap().as_str().to_string())
+                    .unwrap_or_default()
+            }
+            Err(_) => String::new(),
+        }
+    }
+
+    fn screen_size(&self) -> (i32, i32) {
+        let text = self.shell("wm size").unwrap_or_default();
+        let re = Regex::new(r"(\d+)x(\d+)").unwrap();
+        re.captures(&text)
+            .map(|c| {
+                (
+                    c.get(1).unwrap().as_str().parse().unwrap_or(1080),
+                    c.get(2).unwrap().as_str().parse().unwrap_or(2388),
+                )
+            })
+            .unwrap_or((1080, 2388))
+    }
+
+    fn resolve_target(
+        &self,
+        index: Option<i32>,
+        text: Option<String>,
+        x: Option<i32>,
+        y: Option<i32>,
+        generation: Option<i32>,
+    ) -> Result<(i32, i32), String> {
+        if let Some(expected_gen) = generation {
+            let current = self.inner.generation.load(Ordering::SeqCst) as i32;
+            if expected_gen != current {
+                return Err(format!(
+                    "stale observation_generation {} (current {})",
+                    expected_gen, current
+                ));
+            }
+        }
+        if let (Some(px), Some(py)) = (x, y) {
+            return Ok((px, py));
+        }
+        let nodes = self.inner.elements.lock().unwrap();
+        if let Some(idx) = index {
+            if idx < 1 || idx as usize > nodes.len() {
+                return Err(format!("index {} out of range ({} elements)", idx, nodes.len()));
+            }
+            let b = nodes[idx as usize - 1].bounds;
+            return Ok(((b.0 + b.2) / 2, (b.1 + b.3) / 2));
+        }
+        if let Some(query) = text {
+            let needle = query.to_lowercase();
+            for node in nodes.iter() {
+                let hay = format!("{} {}", node.text, node.desc).to_lowercase();
+                if hay.contains(&needle) {
+                    let b = node.bounds;
+                    return Ok(((b.0 + b.2) / 2, (b.1 + b.3) / 2));
+                }
+            }
+            return Err(format!("no element matching '{}'", query));
+        }
+        Err("no target: provide index, text, or x/y".to_string())
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ObserveParams {
+    #[serde(default = "default_true")]
+    filter_interactive_only: bool,
+    #[serde(default)]
+    include_raw_image: bool,
+    #[serde(default)]
+    include_som_image: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TapParams {
+    #[serde(default)]
+    index: Option<i32>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    x: Option<i32>,
+    #[serde(default)]
+    y: Option<i32>,
+    #[serde(default)]
+    observation_generation: Option<i32>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    confirm_destructive: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TypeParams {
+    text: String,
+    #[serde(default)]
+    index: Option<i32>,
+    #[serde(default)]
+    observation_generation: Option<i32>,
+    #[serde(default = "default_true")]
+    clear_existing: bool,
+    #[serde(default)]
+    press_enter: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SwipeParams {
+    #[serde(default)]
+    direction: Option<String>,
+    #[serde(default)]
+    distance: Option<String>,
+    #[serde(default)]
+    start_x: Option<i32>,
+    #[serde(default)]
+    start_y: Option<i32>,
+    #[serde(default)]
+    end_x: Option<i32>,
+    #[serde(default)]
+    end_y: Option<i32>,
+    #[serde(default = "default_duration")]
+    duration_ms: i32,
+}
+
+fn default_duration() -> i32 {
+    250
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct KeyParams {
+    key: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct OpenAppParams {
+    app_name: String,
+    #[serde(default)]
+    stop_existing: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct AssertParams {
+    #[serde(default)]
+    assert_text_present: Option<Vec<String>>,
+    #[serde(default)]
+    assert_text_absent: Option<Vec<String>>,
+    #[serde(default)]
+    assert_app_package: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct WaitParams {
+    #[serde(default)]
+    text_present: Option<Vec<String>>,
+    #[serde(default)]
+    text_absent: Option<Vec<String>>,
+    #[serde(default)]
+    app_package: Option<String>,
+    #[serde(default = "default_timeout")]
+    timeout_ms: i32,
+    #[serde(default = "default_poll")]
+    poll_interval_ms: i32,
+}
+
+fn default_timeout() -> i32 {
+    5000
+}
+fn default_poll() -> i32 {
+    150
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct OpenUrlParams { url: String }
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct OpenSettingsParams {
+    #[serde(default = "default_settings_section")]
+    section: String,
+}
+fn default_settings_section() -> String { "settings".to_string() }
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TextOnlyParams { text: String }
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ScreenshotParams {
+    output_path: String,
+    #[serde(default)]
+    include_som: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct DismissParams {
+    #[serde(default = "default_deny")]
+    action: String,
+}
+fn default_deny() -> String { "deny".to_string() }
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct LongPressParams {
+    #[serde(default)] index: Option<i32>,
+    #[serde(default)] text: Option<String>,
+    #[serde(default)] x: Option<i32>,
+    #[serde(default)] y: Option<i32>,
+    #[serde(default)] observation_generation: Option<i32>,
+    #[serde(default = "default_long_press")] duration_ms: i32,
+}
+fn default_long_press() -> i32 { 800 }
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct DoubleTapParams {
+    #[serde(default)] index: Option<i32>,
+    #[serde(default)] text: Option<String>,
+    #[serde(default)] x: Option<i32>,
+    #[serde(default)] y: Option<i32>,
+    #[serde(default)] observation_generation: Option<i32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct EfficiencyParams {
+    #[serde(default = "default_five")] optimal_steps: i32,
+}
+fn default_five() -> i32 { 5 }
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SettleParams {
+    #[serde(default = "default_two")] max_wait_seconds: f64,
+    #[serde(default = "default_threshold")] settle_threshold: f64,
+}
+fn default_two() -> f64 { 2.0 }
+fn default_threshold() -> f64 { 0.01 }
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct RecordParams { output_path: String }
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ReplayParams {
+    trace_path: String,
+    #[serde(default = "default_true")] enable_self_healing: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct CrawlParams {
+    #[serde(default)] target_package: Option<String>,
+    #[serde(default = "default_five")] max_depth: i32,
+    #[serde(default = "default_budget")] step_budget: i32,
+    #[serde(default = "default_crawl_dir")] output_directory: String,
+}
+fn default_budget() -> i32 { 20 }
+fn default_crawl_dir() -> String { "./crawler_audit".to_string() }
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct PackageParams { package: String }
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct InstallParams { path: String }
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct LogsParams {
+    #[serde(default = "default_log_lines")] lines: i32,
+    #[serde(default)] filter: Option<String>,
+}
+fn default_log_lines() -> i32 { 200 }
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct DragParams {
+    start_x: i32,
+    start_y: i32,
+    end_x: i32,
+    end_y: i32,
+    #[serde(default = "default_drag_duration")] duration_ms: i32,
+}
+fn default_drag_duration() -> i32 { 500 }
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct BatchParams {
+    steps: Vec<Value>,
+    #[serde(default)] list_elements: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct OrientationParams {
+    orientation: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct LocationParams {
+    latitude: f64,
+    longitude: f64,
+    #[serde(default)] accuracy: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ScreenRecordParams {
+    output_path: String,
+    #[serde(default = "default_fps")] fps: f64,
+}
+fn default_fps() -> f64 { 4.0 }
+
+fn error_result(message: &str) -> String {
+    json!({"status": "error", "message": message}).to_string()
+}
+
+fn ok_result(value: Value) -> String {
+    json!({"status": "success", "result": value}).to_string()
+}
+
+#[tool_router(server_handler)]
+impl PhoneHarness {
+    #[tool(description = "Return connection status, hardware metadata, and diagnostics")]
+    async fn phone_health_check(&self) -> String {
+        let serial = if self.inner.serial.is_empty() {
+            "unspecified".to_string()
+        } else {
+            self.inner.serial.clone()
+        };
+        let model = self
+            .shell("getprop ro.product.model")
+            .unwrap_or_default();
+        let version = self
+            .shell("getprop ro.build.version.release")
+            .unwrap_or_default();
+        let (width, height) = self.screen_size();
+        let battery = self.shell("dumpsys battery").unwrap_or_default();
+        let level = Regex::new(r"level:\s*(\d+)")
+            .unwrap()
+            .captures(&battery)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().parse::<i32>().unwrap_or(-1))
+            .unwrap_or(-1);
+        ok_result(json!({
+            "device_id": serial,
+            "platform": "android",
+            "model": model,
+            "os_version": version,
+            "screen_resolution": [width, height],
+            "battery_level": level,
+            "is_connected": !self.inner.serial.is_empty(),
+            "capabilities": ["fast_screencap", "uiautomator_dump", "adb_input"]
+        }))
+    }
+
+    #[tool(description = "Observe the current phone screen and return a compact indexed DOM")]
+    async fn phone_observe(&self, Parameters(params): Parameters<ObserveParams>) -> String {
+        let xml = match self.dump_xml() {
+            Ok(v) => v,
+            Err(e) => return error_result(&format!("uiautomator dump failed: {}", e)),
+        };
+        let nodes = self.parse_nodes(&xml);
+        let dom = self.compact_dom(&nodes, params.filter_interactive_only);
+        *self.inner.elements.lock().unwrap() = nodes.clone();
+        let generation_number = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        ok_result(json!({
+            "foreground_app": self.foreground_package(),
+            "screen_size": format!("{}x{}", self.screen_size().0, self.screen_size().1),
+            "keyboard_visible": false,
+            "element_count": nodes.len(),
+            "compact_dom": dom,
+            "observation_generation": generation_number,
+            "image_requested": params.include_raw_image || params.include_som_image
+        }))
+    }
+
+    #[tool(description = "Tap an element by index, text, or coordinates")]
+    async fn phone_tap(&self, Parameters(params): Parameters<TapParams>) -> String {
+        let target = self.resolve_target(
+            params.index,
+            params.text,
+            params.x,
+            params.y,
+            params.observation_generation,
+        );
+        let (px, py) = match target {
+            Ok(v) => v,
+            Err(e) => return error_result(&e),
+        };
+        let start = Instant::now();
+        match self.shell(&format!("input tap {} {}", px, py)) {
+            Ok(_) => {
+                self.record_action("tap", start.elapsed().as_millis() as u64);
+                ok_result(json!({"action": "tap", "x": px, "y": py}))
+            }
+            Err(e) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Type text into a focused or indexed field")]
+    async fn phone_type(&self, Parameters(params): Parameters<TypeParams>) -> String {
+        if let Some(idx) = params.index {
+            if let Err(e) = self.resolve_target(Some(idx), None, None, None, params.observation_generation) {
+                return error_result(&e);
+            }
+        }
+        if params.clear_existing {
+            let clears = "67 ".repeat(40);
+            let _ = self.shell(&format!("input keyevent 123 {}", clears));
+        }
+        let ascii_safe = params
+            .text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c.is_ascii_whitespace() || ".,!?-_@:/".contains(c));
+        let result = if ascii_safe {
+            let escaped = params
+                .text
+                .replace('\\', "\\\\")
+                .replace(' ', "%s")
+                .replace('\'', "\\'");
+            self.shell(&format!("input text {}", shell_quote(&escaped)))
+        } else {
+            self.shell(&format!(
+                "cmd clipboard set {}",
+                shell_quote(&params.text)
+            ))
+            .and_then(|_| self.shell("input keyevent 279"))
+        };
+        if let Err(e) = result {
+            return error_result(&e);
+        }
+        if params.press_enter {
+            let _ = self.shell("input keyevent 66");
+        }
+        self.record_action("type", 0);
+        ok_result(json!({"action": "type", "chars": params.text.chars().count()}))
+    }
+
+    #[tool(description = "Swipe directionally or by coordinates")]
+    async fn phone_swipe(&self, Parameters(params): Parameters<SwipeParams>) -> String {
+        let (width, height) = self.screen_size();
+        let distance = match params.distance.as_deref() {
+            Some("short") => 300,
+            Some("long") => 1000,
+            _ => 600,
+        };
+        let (sx, sy, ex, ey) = if let (Some(a), Some(b), Some(c), Some(d)) =
+            (params.start_x, params.start_y, params.end_x, params.end_y)
+        {
+            (a, b, c, d)
+        } else {
+            let cx = width / 2;
+            match params.direction.as_deref().unwrap_or("up") {
+                "down" => (cx, height / 3, cx, height / 3 + distance),
+                "left" => (width * 3 / 4, height / 2, width * 3 / 4 - distance, height / 2),
+                "right" => (width / 4, height / 2, width / 4 + distance, height / 2),
+                _ => (cx, height * 2 / 3, cx, height * 2 / 3 - distance),
+            }
+        };
+        match self.shell(&format!(
+            "input swipe {} {} {} {} {}",
+            sx, sy, ex, ey, params.duration_ms
+        )) {
+            Ok(_) => {
+                self.record_action("swipe", 0);
+                ok_result(json!({"action": "swipe", "from": [sx, sy], "to": [ex, ey]}))
+            }
+            Err(e) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Press a system key such as HOME or BACK")]
+    async fn phone_press_key(&self, Parameters(params): Parameters<KeyParams>) -> String {
+        let code = match params.key.to_uppercase().as_str() {
+            "HOME" => 3,
+            "BACK" => 4,
+            "ENTER" => 66,
+            "APP_SWITCH" => 187,
+            "VOLUME_UP" => 24,
+            "VOLUME_DOWN" => 25,
+            "POWER" => 26,
+            "DELETE" => 67,
+            "TAB" => 61,
+            other => return error_result(&format!("unsupported key: {}", other)),
+        };
+        match self.shell(&format!("input keyevent {}", code)) {
+            Ok(_) => {
+                self.record_action("press_key", 0);
+                ok_result(json!({"action": "press_key", "key": params.key}))
+            }
+            Err(e) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Launch an Android app by package identifier")]
+    async fn phone_open_app(&self, Parameters(params): Parameters<OpenAppParams>) -> String {
+        if params.stop_existing {
+            let _ = self.shell(&format!("am force-stop {}", params.app_name));
+        }
+        match self.shell(&format!(
+            "monkey -p {} -c android.intent.category.LAUNCHER 1",
+            params.app_name
+        )) {
+            Ok(_) => {
+                self.record_action("open_app", 0);
+                ok_result(json!({"action": "open_app", "package": params.app_name}))
+            }
+            Err(e) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Deterministically check text and foreground-package conditions")]
+    async fn phone_assert_state(&self, Parameters(params): Parameters<AssertParams>) -> String {
+        let xml = match self.dump_xml() {
+            Ok(v) => v,
+            Err(e) => return error_result(&e),
+        };
+        let nodes = self.parse_nodes(&xml);
+        let screen: String = nodes
+            .iter()
+            .map(|n| format!("{} {}", n.text, n.desc))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        let mut failures = Vec::new();
+        if let Some(items) = &params.assert_text_present {
+            for item in items {
+                if !screen.contains(&item.to_lowercase()) {
+                    failures.push(format!("text not present: {}", item));
+                }
+            }
+        }
+        if let Some(items) = &params.assert_text_absent {
+            for item in items {
+                if screen.contains(&item.to_lowercase()) {
+                    failures.push(format!("text unexpectedly present: {}", item));
+                }
+            }
+        }
+        if let Some(pkg) = &params.assert_app_package {
+            let actual = self.foreground_package();
+            if &actual != pkg {
+                failures.push(format!("expected package {}, got {}", pkg, actual));
+            }
+        }
+        ok_result(json!({"passed": failures.is_empty(), "failures": failures}))
+    }
+
+    #[tool(description = "Poll locally until text or app conditions pass or time out")]
+    async fn phone_wait_for(&self, Parameters(params): Parameters<WaitParams>) -> String {
+        let deadline = Instant::now() + Duration::from_millis(params.timeout_ms.max(0) as u64);
+        loop {
+            let xml = self.dump_xml().unwrap_or_default();
+            let nodes = self.parse_nodes(&xml);
+            let screen: String = nodes
+                .iter()
+                .map(|n| format!("{} {}", n.text, n.desc))
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            let mut passed = true;
+            if let Some(items) = &params.text_present {
+                for item in items {
+                    if !screen.contains(&item.to_lowercase()) {
+                        passed = false;
+                    }
+                }
+            }
+            if let Some(items) = &params.text_absent {
+                for item in items {
+                    if screen.contains(&item.to_lowercase()) {
+                        passed = false;
+                    }
+                }
+            }
+            if let Some(pkg) = &params.app_package {
+                if self.foreground_package() != *pkg {
+                    passed = false;
+                }
+            }
+            if passed {
+                return ok_result(json!({"met": true}));
+            }
+            if Instant::now() >= deadline {
+                return ok_result(json!({"met": false, "timeout_ms": params.timeout_ms}));
+            }
+            tokio::time::sleep(Duration::from_millis(params.poll_interval_ms.max(1) as u64)).await;
+        }
+    }
+
+    #[tool(description = "Read text from the device system clipboard")]
+    async fn phone_get_clipboard(&self) -> String {
+        match self.shell("cmd clipboard get") {
+            Ok(text) => ok_result(json!({"text": text})),
+            Err(e) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Open an HTTP or HTTPS URL in the default browser")]
+    async fn phone_open_url(&self, Parameters(params): Parameters<OpenUrlParams>) -> String {
+        if !params.url.starts_with("http://") && !params.url.starts_with("https://") {
+            return error_result("url must start with http:// or https://");
+        }
+        let start = Instant::now();
+        let result = self.shell(&format!(
+            "am start -a android.intent.action.VIEW -d {}",
+            shell_quote(&params.url)
+        ));
+        self.record_action("open_url", start.elapsed().as_millis() as u64);
+        match result {
+            Ok(_) => ok_result(json!({"action": "open_url", "foreground_app": self.foreground_package()})),
+            Err(e) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Open a specific Android settings section")]
+    async fn phone_open_settings(&self, Parameters(params): Parameters<OpenSettingsParams>) -> String {
+        let action = match params.section.to_lowercase().as_str() {
+            "wifi" | "wi-fi" => "android.settings.WIFI_SETTINGS",
+            "bluetooth" => "android.settings.BLUETOOTH_SETTINGS",
+            "apps" => "android.settings.APPLICATION_SETTINGS",
+            "display" => "android.settings.DISPLAY_SETTINGS",
+            "battery" => "android.settings.BATTERY_SAVER_SETTINGS",
+            _ => "android.settings.SETTINGS",
+        };
+        let start = Instant::now();
+        let result = self.shell(&format!("am start -a {}", action));
+        self.record_action("open_settings", start.elapsed().as_millis() as u64);
+        match result {
+            Ok(_) => ok_result(json!({"action": format!("open_settings({})", params.section), "foreground_app": self.foreground_package()})),
+            Err(e) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Set device clipboard text for fast unicode pasting")]
+    async fn phone_set_clipboard(&self, Parameters(params): Parameters<TextOnlyParams>) -> String {
+        match self.shell(&format!("cmd clipboard set {}", shell_quote(&params.text))) {
+            Ok(_) => ok_result(json!({"clipboard_set": true})),
+            Err(e) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Capture a phone screenshot to a local file path")]
+    async fn phone_save_screenshot(&self, Parameters(params): Parameters<ScreenshotParams>) -> String {
+        let bytes = self.adb_bytes(&["exec-out", "screencap", "-p"]).unwrap_or_default();
+        if bytes.len() < 100 {
+            return error_result("screencap returned no image data (secure window or unsupported device)");
+        }
+        if let Some(parent) = std::path::Path::new(&params.output_path).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match std::fs::write(&params.output_path, &bytes) {
+            Ok(_) => ok_result(json!({
+                "saved_path": params.output_path,
+                "bytes": bytes.len(),
+                "som_annotated": false,
+                "note": "raw framebuffer capture; SoM overlay not implemented in Rust build"
+            })),
+            Err(e) => error_result(&format!("write failed: {}", e)),
+        }
+    }
+
+    #[tool(description = "Detect and respond to a system permission or alert dialog")]
+    async fn phone_dismiss_dialog(&self, Parameters(params): Parameters<DismissParams>) -> String {
+        let keywords: Vec<&str> = match params.action.as_str() {
+            "allow" => vec!["allow", "ok", "yes", "continue"],
+            "dismiss" => vec!["dismiss", "close"],
+            _ => vec!["deny", "cancel", "no", "disallow"],
+        };
+        let xml = match self.dump_xml() {
+            Ok(v) => v,
+            Err(e) => return error_result(&e),
+        };
+        let nodes = self.parse_nodes(&xml);
+        let mut target = None;
+        for node in &nodes {
+            if !node.clickable { continue; }
+            let label = format!("{} {}", node.text, node.desc).to_lowercase();
+            if keywords.iter().any(|k| label.contains(k)) {
+                target = Some(((node.bounds.0 + node.bounds.2) / 2, (node.bounds.1 + node.bounds.3) / 2, label));
+                break;
+            }
+        }
+        let start = Instant::now();
+        let result = match target.clone() {
+            Some((x, y, _)) => self.shell(&format!("input tap {} {}", x, y)),
+            None if params.action == "dismiss" => self.shell("input keyevent 4"),
+            None => Err("no matching dialog button found".to_string()),
+        };
+        self.record_action("dismiss_dialog", start.elapsed().as_millis() as u64);
+        match result {
+            Ok(_) => ok_result(json!({"action": format!("dismiss_dialog({})", params.action), "target": target.map(|t| t.2), "foreground_app": self.foreground_package()})),
+            Err(e) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Long-press an element by index, text, or coordinates")]
+    async fn phone_long_press(&self, Parameters(params): Parameters<LongPressParams>) -> String {
+        let target = self.resolve_target(params.index, params.text, params.x, params.y, params.observation_generation);
+        let (x, y) = match target { Ok(v) => v, Err(e) => return error_result(&e) };
+        let start = Instant::now();
+        let result = self.shell(&format!("input swipe {} {} {} {} {}", x, y, x, y, params.duration_ms.max(100)));
+        self.record_action("long_press", start.elapsed().as_millis() as u64);
+        match result {
+            Ok(_) => ok_result(json!({"action": "long_press", "x": x, "y": y, "duration_ms": params.duration_ms})),
+            Err(e) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Double-tap an element by index, text, or coordinates")]
+    async fn phone_double_tap(&self, Parameters(params): Parameters<DoubleTapParams>) -> String {
+        let target = self.resolve_target(params.index, params.text, params.x, params.y, params.observation_generation);
+        let (x, y) = match target { Ok(v) => v, Err(e) => return error_result(&e) };
+        let start = Instant::now();
+        let first = self.shell(&format!("input tap {} {}", x, y));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let second = self.shell(&format!("input tap {} {}", x, y));
+        self.record_action("double_tap", start.elapsed().as_millis() as u64);
+        match (first, second) {
+            (Ok(_), Ok(_)) => ok_result(json!({"action": "double_tap", "x": x, "y": y})),
+            (Err(e), _) | (_, Err(e)) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Report step budget usage, latency, and efficiency for this session")]
+    async fn phone_efficiency_report(&self, Parameters(params): Parameters<EfficiencyParams>) -> String {
+        let used = self.inner.action_count.load(Ordering::SeqCst) as i32;
+        let times = self.inner.latencies.lock().map(|t| t.clone()).unwrap_or_default();
+        let avg = if times.is_empty() { 0.0 } else {
+            times.iter().sum::<u64>() as f64 / times.len() as f64
+        };
+        let score = if used <= 0 { 1.0 } else { params.optimal_steps.max(1) as f64 / used as f64 };
+        ok_result(json!({
+            "steps_used": used,
+            "steps_remaining": (20 - used).max(0),
+            "average_latency_ms": avg,
+            "efficiency_score": score
+        }))
+    }
+
+    #[tool(description = "Wait until the screen content stops changing")]
+    async fn phone_wait_for_settle(&self, Parameters(params): Parameters<SettleParams>) -> String {
+        let deadline = Instant::now() + Duration::from_millis((params.max_wait_seconds.max(0.0) * 1000.0) as u64);
+        let mut previous = self.dump_xml().unwrap_or_default();
+        let mut settled = true;
+        loop {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let current = self.dump_xml().unwrap_or_default();
+            let different = current != previous;
+            let ratio = if previous.len().max(1) < current.len() {
+                (current.len() - previous.len()) as f64 / previous.len().max(1) as f64
+            } else if current.len() < previous.len() {
+                (previous.len() - current.len()) as f64 / previous.len().max(1) as f64
+            } else { 0.0 };
+            previous = current;
+            if ratio <= params.settle_threshold.max(0.0) { break; }
+            settled = false;
+            if Instant::now() >= deadline { break; }
+        }
+        ok_result(json!({
+            "is_settled": settled,
+            "method": "ui_hierarchy_stability",
+            "note": "DOM-based approximation; perceptual image diff not implemented in Rust build"
+        }))
+    }
+
+    #[tool(description = "Start recording interaction steps to a JSONL trace file")]
+    async fn phone_start_recording(&self, Parameters(params): Parameters<RecordParams>) -> String {
+        if let Ok(mut path) = self.inner.recording_path.lock() { *path = Some(params.output_path.clone()); }
+        if let Ok(mut steps) = self.inner.trace_steps.lock() { steps.clear(); }
+        ok_result(json!({"status": "recording_started", "output_path": params.output_path}))
+    }
+
+    #[tool(description = "Stop recording and write the trace file")]
+    async fn phone_stop_recording(&self) -> String {
+        let path = self.inner.recording_path.lock().ok().and_then(|p| p.clone());
+        let steps = self.inner.trace_steps.lock().map(|s| s.clone()).unwrap_or_default();
+        let mut text = String::new();
+        for step in &steps { text.push_str(&step.to_string()); text.push('\n'); }
+        let result = match (&path, std::fs::write(path.as_deref().unwrap_or(""), text)) {
+            (Some(p), Ok(_)) => ok_result(json!({"status": "recording_stopped", "output_path": p, "steps": steps.len()})),
+            _ => error_result("no active recording or write failed"),
+        };
+        if let Ok(mut p) = self.inner.recording_path.lock() { *p = None; }
+        if let Ok(mut s) = self.inner.trace_steps.lock() { s.clear(); }
+        result
+    }
+
+    #[tool(description = "Replay a recorded interaction trace")]
+    async fn phone_replay_trace(&self, Parameters(params): Parameters<ReplayParams>) -> String {
+        let content = match std::fs::read_to_string(&params.trace_path) {
+            Ok(v) => v,
+            Err(e) => return error_result(&format!("cannot read trace: {}", e)),
+        };
+        let mut executed = 0;
+        let mut failed = 0;
+        for line in content.lines() {
+            if line.trim().is_empty() { continue; }
+            let step: Value = match serde_json::from_str(line) { Ok(v) => v, Err(_) => { failed += 1; continue; } };
+            let action = step.get("action").and_then(|v| v.as_str()).unwrap_or("tap").to_string();
+            let idx = step.get("index").and_then(|v| v.as_i64()).map(|v| v as i32);
+            let txt = step.get("text").and_then(|v| v.as_str()).map(|v| v.to_string());
+            let px = step.get("x").and_then(|v| v.as_i64()).map(|v| v as i32);
+            let py = step.get("y").and_then(|v| v.as_i64()).map(|v| v as i32);
+            let target = self.resolve_target(idx, if params.enable_self_healing { txt } else { None }, px, py, None);
+            let ok = match target {
+                Ok((x, y)) => {
+                    let cmd = if action == "long_press" {
+                        format!("input swipe {} {} {} {} 800", x, y, x, y)
+                    } else {
+                        format!("input tap {} {}", x, y)
+                    };
+                    self.shell(&cmd).is_ok()
+                }
+                Err(_) => false,
+            };
+            if ok { executed += 1; self.record_action("replay_step", 0); } else { failed += 1; }
+        }
+        ok_result(json!({"executed": executed, "failed": failed, "self_healing": params.enable_self_healing}))
+    }
+
+    #[tool(description = "Explore an app screen graph and write a QA audit report")]
+    async fn phone_crawl_app(&self, Parameters(params): Parameters<CrawlParams>) -> String {
+        let package = params.target_package.unwrap_or_else(|| self.foreground_package());
+        let _ = self.shell(&format!("monkey -p {} -c android.intent.category.LAUNCHER 1", package));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let destructive = ["factory reset", "erase all", "wipe data", "delete account", "uninstall"];
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<String> = VecDeque::new();
+        let mut screens = 0;
+        let mut steps = 0;
+        queue.push_back("__start__".to_string());
+        while steps < params.step_budget && screens < params.max_depth && !queue.is_empty() {
+            let _ = queue.pop_front();
+            let xml = self.dump_xml().unwrap_or_default();
+            let hash = format!("{:x}", xml.len());
+            if visited.contains(&hash) { continue; }
+            visited.insert(hash);
+            screens += 1;
+            let nodes = self.parse_nodes(&xml);
+            let mut next = None;
+            for node in &nodes {
+                if !node.clickable { continue; }
+                let label = format!("{} {}", node.text, node.desc);
+                if destructive.iter().any(|word| label.to_lowercase().contains(word)) { continue; }
+                next = Some(((node.bounds.0 + node.bounds.2) / 2, (node.bounds.1 + node.bounds.3) / 2, label));
+                break;
+            }
+            if let Some((x, y, label)) = next {
+                let start = Instant::now();
+                let _ = self.shell(&format!("input tap {} {}", x, y));
+                self.record_action("crawl_step", start.elapsed().as_millis() as u64);
+                steps += 1;
+                queue.push_back(label);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let _ = std::fs::create_dir_all(&params.output_directory);
+        let mut report = format!("# QA audit\n\npackage: {}\nscreens: {}\nsteps: {}\n\n", package, screens, steps);
+        for screen in &visited { report.push_str(&format!("- screen {}\n", screen)); }
+        let report_path = format!("{}/QA_AUDIT_REPORT.md", params.output_directory);
+        let _ = std::fs::write(&report_path, report);
+        ok_result(json!({"package": package, "screens": screens, "steps": steps, "report": report_path}))
+    }
+
+    #[tool(description = "List connected ADB devices with their state")]
+    async fn phone_list_devices(&self) -> String {
+        let text = Command::new(ADB).arg("devices").arg("-l").output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        let mut devices = Vec::new();
+        for line in text.lines().skip(1) {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 2 {
+                devices.push(json!({
+                    "serial": parts[0],
+                    "state": parts[1],
+                    "model": parts.iter().find(|p| p.starts_with("model:")).map(|p| &p[6..]).unwrap_or("")
+                }));
+            }
+        }
+        ok_result(json!({"devices": devices, "count": devices.len()}))
+    }
+
+    #[tool(description = "List installed third-party app packages")]
+    async fn phone_list_apps(&self) -> String {
+        match self.shell("cmd package list packages -3") {
+            Ok(text) => {
+                let apps: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("package:")).collect();
+                ok_result(json!({"packages": apps, "count": apps.len()}))
+            }
+            Err(e) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Get the currently foreground app package")]
+    async fn phone_get_foreground_app(&self) -> String {
+        ok_result(json!({"package": self.foreground_package()}))
+    }
+
+    #[tool(description = "Force-stop an app by package name")]
+    async fn phone_terminate_app(&self, Parameters(params): Parameters<PackageParams>) -> String {
+        match self.shell(&format!("am force-stop {}", params.package)) {
+            Ok(_) => ok_result(json!({"terminated": params.package})),
+            Err(e) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Install an APK from a local filesystem path")]
+    async fn phone_install_app(&self, Parameters(params): Parameters<InstallParams>) -> String {
+        let mut cmd = Command::new(ADB);
+        if !self.inner.serial.is_empty() { cmd.arg("-s").arg(&self.inner.serial); }
+        let out = cmd.arg("install").arg("-r").arg(&params.path).output();
+        match out {
+            Ok(o) if o.status.success() => ok_result(json!({"installed": params.path})),
+            Ok(o) => error_result(&String::from_utf8_lossy(&o.stdout).trim().to_string()),
+            Err(e) => error_result(&e.to_string()),
+        }
+    }
+
+    #[tool(description = "Uninstall an app by package name")]
+    async fn phone_uninstall_app(&self, Parameters(params): Parameters<PackageParams>) -> String {
+        match self.shell(&format!("pm uninstall {}", params.package)) {
+            Ok(text) => ok_result(json!({"uninstalled": params.package, "result": text})),
+            Err(e) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Clear all data for an app package")]
+    async fn phone_clear_app_data(&self, Parameters(params): Parameters<PackageParams>) -> String {
+        match self.shell(&format!("pm clear {}", params.package)) {
+            Ok(text) => ok_result(json!({"cleared": params.package, "result": text})),
+            Err(e) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Read Android logcat with optional filter")]
+    async fn phone_get_device_logs(&self, Parameters(params): Parameters<LogsParams>) -> String {
+        let mut command = format!("logcat -d -t {}", params.lines.max(1));
+        if let Some(filter) = &params.filter {
+            if !filter.is_empty() { command.push_str(&format!(" | grep {}", shell_quote(filter))); }
+        }
+        match self.shell(&command) {
+            Ok(text) => ok_result(json!({"lines": text.lines().count(), "log": text})),
+            Err(e) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Drag from one point to another")]
+    async fn phone_drag(&self, Parameters(params): Parameters<DragParams>) -> String {
+        let start = Instant::now();
+        let result = self.shell(&format!(
+            "input swipe {} {} {} {} {}",
+            params.start_x, params.start_y, params.end_x, params.end_y, params.duration_ms.max(50)
+        ));
+        self.record_action("drag", start.elapsed().as_millis() as u64);
+        match result {
+            Ok(_) => ok_result(json!({"action": "drag", "from": [params.start_x, params.start_y], "to": [params.end_x, params.end_y]})),
+            Err(e) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Run multiple phone actions in one call")]
+    async fn phone_batch(&self, Parameters(params): Parameters<BatchParams>) -> String {
+        let mut results = Vec::new();
+        for step in &params.steps {
+            let name = step.get("tool").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let args = step.get("args");
+            let get = |key: &str| args.and_then(|a| a.get(key));
+            let num = |key: &str| get(key).and_then(|v| v.as_i64()).map(|v| v as i32);
+            let text = |key: &str| get(key).and_then(|v| v.as_str()).map(|v| v.to_string());
+            let outcome = match name.as_str() {
+                "tap" | "long_press" => {
+                    let target = self.resolve_target(num("index"), text("text"), num("x"), num("y"), num("observation_generation"));
+                    match target {
+                        Ok((x, y)) => {
+                            let cmd = if name == "long_press" {
+                                format!("input swipe {} {} {} {} 800", x, y, x, y)
+                            } else { format!("input tap {} {}", x, y) };
+                            self.shell(&cmd).map(|_| json!({"ok": true, "x": x, "y": y}))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                "press_key" => {
+                    let key = text("key").unwrap_or_default().to_uppercase();
+                    let code = match key.as_str() {
+                        "HOME" => 3, "BACK" => 4, "ENTER" => 66, "APP_SWITCH" => 187,
+                        "VOLUME_UP" => 24, "VOLUME_DOWN" => 25, "POWER" => 26, "DELETE" => 67,
+                        _ => -1,
+                    };
+                    if code < 0 { Err(format!("unsupported key: {}", key)) }
+                    else { self.shell(&format!("input keyevent {}", code)).map(|_| json!({"ok": true, "key": key})) }
+                }
+                "swipe" => {
+                    let cmd = match (num("start_x"), num("start_y"), num("end_x"), num("end_y")) {
+                        (Some(a), Some(b), Some(c), Some(d)) => format!("input swipe {} {} {} {} 250", a, b, c, d),
+                        _ => {
+                            let (w, h) = self.screen_size();
+                            match text("direction").unwrap_or_default().as_str() {
+                                "down" => format!("input swipe {} {} {} {} 250", w/2, h/3, w/2, h/3+600),
+                                "left" => format!("input swipe {} {} {} {} 250", w*3/4, h/2, w*3/4-600, h/2),
+                                "right" => format!("input swipe {} {} {} {} 250", w/4, h/2, w/4+600, h/2),
+                                _ => format!("input swipe {} {} {} {} 250", w/2, h*2/3, w/2, h*2/3-600),
+                            }
+                        }
+                    };
+                    self.shell(&cmd).map(|_| json!({"ok": true}))
+                }
+                "type" => {
+                    let value = text("text").unwrap_or_default();
+                    self.shell(&format!("cmd clipboard set {}", shell_quote(&value)))
+                        .and_then(|_| self.shell("input keyevent 279"))
+                        .map(|_| json!({"ok": true, "chars": value.chars().count()}))
+                }
+                "delay" => {
+                    tokio::time::sleep(Duration::from_millis(num("ms").unwrap_or(100).max(0) as u64)).await;
+                    Ok(json!({"ok": true}))
+                }
+                _ => Err(format!("unsupported batch tool: {}", name)),
+            };
+            self.record_action("batch_step", 0);
+            let (ok_value, error_text) = match outcome {
+                Ok(value) => (Some(value), None),
+                Err(message) => (None, Some(message)),
+            };
+            results.push(json!({"tool": name, "result": ok_value, "error": error_text}));
+        }
+        let dom = if params.list_elements {
+            let xml = self.dump_xml().unwrap_or_default();
+            self.compact_dom(&self.parse_nodes(&xml), true)
+        } else { String::new() };
+        ok_result(json!({"steps": results.len(), "results": results, "compact_dom": dom}))
+    }
+
+    #[tool(description = "Return the current screen as a PNG image content block")]
+    async fn phone_take_screenshot(&self) -> Result<CallToolResult, McpError> {
+        let bytes = self.adb_bytes(&["exec-out", "screencap", "-p"]).unwrap_or_default();
+        if bytes.len() < 100 {
+            return Err(McpError::internal_error(
+                "screencap returned no image data (secure window or unsupported device)".to_string(),
+                None,
+            ));
+        }
+        let encoded = base64::prelude::BASE64_STANDARD.encode(&bytes);
+        Ok(CallToolResult::success(vec![ContentBlock::image(encoded, "image/png")]))
+    }
+
+    #[tool(description = "Get the current device orientation")]
+    async fn phone_get_orientation(&self) -> String {
+        let rotation = self.shell("settings get system user_rotation").unwrap_or_default();
+        let window = self.shell("dumpsys window | grep mCurrentRotation").unwrap_or_default();
+        let name = match rotation.trim() {
+            "1" | "3" => "landscape",
+            _ => "portrait",
+        };
+        ok_result(json!({
+            "orientation": name,
+            "user_rotation": rotation.trim(),
+            "window": window.trim()
+        }))
+    }
+
+    #[tool(description = "Set device orientation (portrait or landscape)")]
+    async fn phone_set_orientation(&self, Parameters(params): Parameters<OrientationParams>) -> String {
+        let value = match params.orientation.to_lowercase().as_str() {
+            "portrait" => "0",
+            "landscape" => "1",
+            "reverse_portrait" => "2",
+            "reverse_landscape" => "3",
+            other => return error_result(&format!("unsupported orientation: {}", other)),
+        };
+        let _ = self.shell("settings put system accelerometer_rotation 0");
+        match self.shell(&format!("settings put system user_rotation {}", value)) {
+            Ok(_) => ok_result(json!({"orientation": params.orientation, "user_rotation": value})),
+            Err(e) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Override device GPS location with a mock provider")]
+    async fn phone_set_location(&self, Parameters(params): Parameters<LocationParams>) -> String {
+        let _ = self.shell("appops set 2000 android:mock_location allow");
+        let _ = self.shell("cmd location providers add-test-provider oc-mock --supportsAltitude");
+        let _ = self.shell("cmd location providers set-test-provider-enabled oc-mock true");
+        let mut command = format!(
+            "cmd location providers set-test-provider-location oc-mock --location {},{}",
+            params.latitude, params.longitude
+        );
+        if let Some(accuracy) = params.accuracy {
+            command.push_str(&format!(" --accuracy {}", accuracy));
+        }
+        match self.shell(&command) {
+            Ok(_) => ok_result(json!({"provider": "oc-mock", "latitude": params.latitude, "longitude": params.longitude})),
+            Err(e) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Remove the mocked GPS location provider")]
+    async fn phone_clear_location(&self) -> String {
+        match self.shell("cmd location providers remove-test-provider oc-mock") {
+            Ok(_) => ok_result(json!({"provider": "oc-mock", "removed": true})),
+            Err(e) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Start screen video recording using frame capture")]
+    async fn phone_start_screen_recording(&self, Parameters(params): Parameters<ScreenRecordParams>) -> String {
+        if self.inner.screen_handle.lock().map(|h| h.is_some()).unwrap_or(false) {
+            return error_result("screen recording already active");
+        }
+        let dir = std::env::temp_dir()
+            .join(format!(
+                "oc_screen_{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+            ))
+            .to_string_lossy()
+            .to_string();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            return error_result(&format!("cannot create frame dir: {}", e));
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        if let Ok(mut slot) = self.inner.screen_stop.lock() { *slot = Some(stop.clone()); }
+        if let Ok(mut slot) = self.inner.screen_dir.lock() { *slot = Some(dir.clone()); }
+        if let Ok(mut slot) = self.inner.screen_output.lock() { *slot = Some(params.output_path.clone()); }
+        if let Ok(mut slot) = self.inner.screen_fps.lock() { *slot = params.fps; }
+        let harness = self.clone();
+        let stop_thread = stop.clone();
+        let dir_thread = dir.clone();
+        let fps_thread = params.fps.max(1.0);
+        let handle = thread::spawn(move || {
+            let interval = Duration::from_millis((1000.0 / fps_thread) as u64);
+            let mut frame = 0u64;
+            while !stop_thread.load(Ordering::SeqCst) {
+                if let Ok(bytes) = harness.adb_bytes(&["exec-out", "screencap", "-p"]) {
+                    if bytes.len() > 100 {
+                        let path = format!("{}/frame_{:05}.png", dir_thread, frame);
+                        let _ = std::fs::write(path, &bytes);
+                        frame += 1;
+                    }
+                }
+                thread::sleep(interval);
+            }
+        });
+        if let Ok(mut slot) = self.inner.screen_handle.lock() { *slot = Some(handle); }
+        ok_result(json!({"status": "screen_recording_started", "frames_dir": dir, "fps": params.fps, "output_path": params.output_path}))
+    }
+
+    #[tool(description = "Stop screen recording and encode frames to MP4")]
+    async fn phone_stop_screen_recording(&self) -> String {
+        if let Ok(mut slot) = self.inner.screen_stop.lock() {
+            if let Some(flag) = slot.as_ref() { flag.store(true, Ordering::SeqCst); }
+        }
+        if let Ok(mut slot) = self.inner.screen_handle.lock() {
+            if let Some(handle) = slot.take() { let _ = handle.join(); }
+        }
+        let dir = self.inner.screen_dir.lock().ok().and_then(|d| d.clone()).unwrap_or_default();
+        let output = self.inner.screen_output.lock().ok().and_then(|o| o.clone()).unwrap_or_default();
+        let fps = self.inner.screen_fps.lock().map(|f| *f).unwrap_or(4.0);
+        let frames = std::fs::read_dir(&dir).map(|r| r.count()).unwrap_or(0);
+        let pattern = format!("{}/frame_%05d.png", dir);
+        let encode = Command::new("ffmpeg")
+            .args(["-y", "-framerate", &fps.to_string(), "-i", &pattern,
+                  "-c:v", "libx264", "-pix_fmt", "yuv420p", &output])
+            .output();
+        let result = match encode {
+            Ok(o) if o.status.success() => {
+                let bytes = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+                ok_result(json!({"status": "screen_recording_stopped", "output_path": output, "frames": frames, "bytes": bytes}))
+            }
+            Ok(o) => error_result(&String::from_utf8_lossy(&o.stderr).chars().rev().take(400).collect::<String>()),
+            Err(e) => error_result(&format!("ffmpeg failed: {}", e)),
+        };
+        if let Ok(mut slot) = self.inner.screen_stop.lock() { *slot = None; }
+        if let Ok(mut slot) = self.inner.screen_dir.lock() { *slot = None; }
+        if let Ok(mut slot) = self.inner.screen_output.lock() { *slot = None; }
+        result
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let service = PhoneHarness::new().serve(stdio()).await?;
+    service.waiting().await?;
+    Ok(())
+}
