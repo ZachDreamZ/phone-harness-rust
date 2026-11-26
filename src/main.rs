@@ -107,17 +107,15 @@ impl PhoneHarness {
         if let Ok(mut times) = self.inner.latencies.lock() {
             times.push(latency_ms);
         }
-        if let Ok(path) = self.inner.recording_path.lock() {
-            if path.is_some() {
-                if let Ok(mut steps) = self.inner.trace_steps.lock() {
+        if let Ok(path) = self.inner.recording_path.lock()
+            && path.is_some()
+                && let Ok(mut steps) = self.inner.trace_steps.lock() {
                     steps.push(json!({
                         "action": action,
                         "latency_ms": latency_ms,
                         "generation": self.inner.generation.load(Ordering::SeqCst)
                     }));
                 }
-            }
-        }
     }
 
     fn detect_serial() -> String {
@@ -449,7 +447,9 @@ struct TextOnlyParams { text: String }
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ScreenshotParams {
     output_path: String,
+    // Accepted for schema compatibility with the Python harness; SoM overlay is not implemented.
     #[serde(default)]
+    #[allow(dead_code)]
     include_som: bool,
 }
 
@@ -650,11 +650,10 @@ impl PhoneHarness {
 
     #[tool(description = "Type text into a focused or indexed field")]
     async fn phone_type(&self, Parameters(params): Parameters<TypeParams>) -> String {
-        if let Some(idx) = params.index {
-            if let Err(e) = self.resolve_target(Some(idx), None, None, None, params.observation_generation) {
+        if let Some(idx) = params.index
+            && let Err(e) = self.resolve_target(Some(idx), None, None, None, params.observation_generation) {
                 return error_result(&e);
             }
-        }
         if params.clear_existing {
             let clears = "67 ".repeat(40);
             let _ = self.shell(&format!("input keyevent 123 {}", clears));
@@ -824,11 +823,10 @@ impl PhoneHarness {
                     }
                 }
             }
-            if let Some(pkg) = &params.app_package {
-                if self.foreground_package() != *pkg {
+            if let Some(pkg) = &params.app_package
+                && self.foreground_package() != *pkg {
                     passed = false;
                 }
-            }
             if passed {
                 return ok_result(json!({"met": true}));
             }
@@ -997,7 +995,7 @@ impl PhoneHarness {
         loop {
             tokio::time::sleep(Duration::from_millis(150)).await;
             let current = self.dump_xml().unwrap_or_default();
-            let different = current != previous;
+            let _different = current != previous;
             let ratio = if previous.len().max(1) < current.len() {
                 (current.len() - previous.len()) as f64 / previous.len().max(1) as f64
             } else if current.len() < previous.len() {
@@ -1164,7 +1162,7 @@ impl PhoneHarness {
         let out = cmd.arg("install").arg("-r").arg(&params.path).output();
         match out {
             Ok(o) if o.status.success() => ok_result(json!({"installed": params.path})),
-            Ok(o) => error_result(&String::from_utf8_lossy(&o.stdout).trim().to_string()),
+            Ok(o) => error_result(String::from_utf8_lossy(&o.stdout).trim()),
             Err(e) => error_result(&e.to_string()),
         }
     }
@@ -1188,9 +1186,8 @@ impl PhoneHarness {
     #[tool(description = "Read Android logcat with optional filter")]
     async fn phone_get_device_logs(&self, Parameters(params): Parameters<LogsParams>) -> String {
         let mut command = format!("logcat -d -t {}", params.lines.max(1));
-        if let Some(filter) = &params.filter {
-            if !filter.is_empty() { command.push_str(&format!(" | grep {}", shell_quote(filter))); }
-        }
+        if let Some(filter) = &params.filter
+            && !filter.is_empty() { command.push_str(&format!(" | grep {}", shell_quote(filter))); }
         match self.shell(&command) {
             Ok(text) => ok_result(json!({"lines": text.lines().count(), "log": text})),
             Err(e) => error_result(&e),
@@ -1385,13 +1382,12 @@ impl PhoneHarness {
             let interval = Duration::from_millis((1000.0 / fps_thread) as u64);
             let mut frame = 0u64;
             while !stop_thread.load(Ordering::SeqCst) {
-                if let Ok(bytes) = harness.adb_bytes(&["exec-out", "screencap", "-p"]) {
-                    if bytes.len() > 100 {
+                if let Ok(bytes) = harness.adb_bytes(&["exec-out", "screencap", "-p"])
+                    && bytes.len() > 100 {
                         let path = format!("{}/frame_{:05}.png", dir_thread, frame);
                         let _ = std::fs::write(path, &bytes);
                         frame += 1;
                     }
-                }
                 thread::sleep(interval);
             }
         });
@@ -1401,12 +1397,10 @@ impl PhoneHarness {
 
     #[tool(description = "Stop screen recording and encode frames to MP4")]
     async fn phone_stop_screen_recording(&self) -> String {
-        if let Ok(mut slot) = self.inner.screen_stop.lock() {
-            if let Some(flag) = slot.as_ref() { flag.store(true, Ordering::SeqCst); }
-        }
-        if let Ok(mut slot) = self.inner.screen_handle.lock() {
-            if let Some(handle) = slot.take() { let _ = handle.join(); }
-        }
+        if let Ok(slot) = self.inner.screen_stop.lock()
+            && let Some(flag) = slot.as_ref() { flag.store(true, Ordering::SeqCst); }
+        if let Ok(mut slot) = self.inner.screen_handle.lock()
+            && let Some(handle) = slot.take() { let _ = handle.join(); }
         let dir = self.inner.screen_dir.lock().ok().and_then(|d| d.clone()).unwrap_or_default();
         let output = self.inner.screen_output.lock().ok().and_then(|o| o.clone()).unwrap_or_default();
         let fps = self.inner.screen_fps.lock().map(|f| *f).unwrap_or(4.0);
