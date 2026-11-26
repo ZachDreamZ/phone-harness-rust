@@ -112,6 +112,10 @@ On Windows with the MSVC toolchain you need the Visual Studio C++ build tools **
 - `phone_replay_trace` and `phone_crawl_app` are simplified versions of their Python counterparts.
 - `phone_get_clipboard` may return empty on Android 12; `phone_set_clipboard` works.
 
+## Registry identity
+
+- MCP Registry name: `mcp-name: io.github.ZachDreamZ/phone-harness-rust`
+
 ## Research credits
 
 Capability ideas came from [mobile-next/mobile-mcp](https://github.com/mobile-next/mobile-mcp), [CursorTouch/Android-MCP](https://github.com/CursorTouch/Android-MCP), and the original [universal-phone-harness](https://github.com/ZachDreamZ/universal-phone-harness). MCP transport is the official Rust SDK [rmcp](https://github.com/modelcontextprotocol/rust-sdk).
