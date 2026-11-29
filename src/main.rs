@@ -6,9 +6,10 @@ use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::schemars::JsonSchema;
 use rmcp::transport::stdio;
 use rmcp::{ServiceExt, tool, tool_router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -623,6 +624,12 @@ struct TextOnlyParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct ConfigSetParams {
+    key: String,
+    value: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct ScreenshotParams {
     output_path: String,
     // Accepted for schema compatibility with the Python harness; SoM overlay is not implemented.
@@ -788,6 +795,67 @@ struct ScreenRecordParams {
 }
 fn default_fps() -> f64 {
     4.0
+}
+
+/// Built-in harness version. Kept in sync with the Cargo package version at
+/// compile time so the offline update check never needs a network request.
+const PHONE_HARNESS_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Local, on-disk configuration. All fields are optional so an absent or
+/// partial config file still yields a usable default.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PhoneConfig {
+    #[serde(default)]
+    platform: String,
+    #[serde(default)]
+    adb: String,
+    #[serde(default)]
+    serial: String,
+}
+
+/// Only these keys may be written through `phone_config_set`.
+fn valid_config_key(key: &str) -> bool {
+    matches!(key, "platform" | "adb" | "serial")
+}
+
+/// Parse a config file body. Malformed or partial files fall back to defaults
+/// rather than failing the tools that read them.
+fn parse_config(text: &str) -> PhoneConfig {
+    serde_json::from_str(text).unwrap_or_default()
+}
+
+fn home_dir() -> PathBuf {
+    for key in ["HOME", "USERPROFILE"] {
+        if let Ok(value) = std::env::var(key) {
+            let path = PathBuf::from(value);
+            if !path.as_os_str().is_empty() {
+                return path;
+            }
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn config_path() -> PathBuf {
+    home_dir().join(".phone_harness").join("config.json")
+}
+
+/// Apply a validated key/value pair to the in-memory config. The caller is
+/// responsible for calling `valid_config_key` first.
+fn set_config_value(config: &mut PhoneConfig, key: &str, value: &str) {
+    match key {
+        "platform" => config.platform = value.to_string(),
+        "adb" => config.adb = value.to_string(),
+        "serial" => config.serial = value.to_string(),
+        _ => {}
+    }
+}
+
+fn read_config() -> (PhoneConfig, bool) {
+    match std::fs::read_to_string(config_path()) {
+        Ok(text) => (parse_config(&text), true),
+        Err(_) => (PhoneConfig::default(), false),
+    }
 }
 
 fn error_result(message: &str) -> String {
@@ -2144,6 +2212,64 @@ impl PhoneHarness {
         }
         result
     }
+
+    #[tool(description = "Read the local phone harness JSON config under the user home directory")]
+    async fn phone_config_get(&self) -> String {
+        let (config, exists) = read_config();
+        ok_result(json!({
+            "path": config_path().to_string_lossy(),
+            "exists": exists,
+            "version": PHONE_HARNESS_VERSION,
+            "platform": config.platform,
+            "adb": config.adb,
+            "serial": config.serial
+        }))
+    }
+
+    #[tool(description = "Set one config key (platform, adb, or serial) in the local JSON config")]
+    async fn phone_config_set(&self, Parameters(params): Parameters<ConfigSetParams>) -> String {
+        if !valid_config_key(&params.key) {
+            return error_result(&format!(
+                "unsupported config key '{}' (allowed: platform, adb, serial)",
+                params.key
+            ));
+        }
+        let (mut config, _) = read_config();
+        set_config_value(&mut config, &params.key, &params.value);
+        let path = config_path();
+        if let Some(parent) = path.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            return error_result(&format!("cannot create config dir: {}", e));
+        }
+        let body = match serde_json::to_string_pretty(&config) {
+            Ok(body) => body,
+            Err(e) => return error_result(&format!("cannot serialize config: {}", e)),
+        };
+        if let Err(e) = std::fs::write(&path, body) {
+            return error_result(&format!("cannot write config: {}", e));
+        }
+        ok_result(json!({
+            "key": params.key,
+            "value": params.value,
+            "path": path.to_string_lossy(),
+            "config": config
+        }))
+    }
+
+    #[tool(
+        description = "Check for updates offline using the built-in version constant; makes no network calls"
+    )]
+    async fn phone_update_check(&self) -> String {
+        ok_result(json!({
+            "current_version": PHONE_HARNESS_VERSION,
+            "latest_version": PHONE_HARNESS_VERSION,
+            "update_available": false,
+            "offline": true,
+            "source": "built-in version constant",
+            "note": "offline-only check; no network request was made"
+        }))
+    }
 }
 
 #[tokio::main]
@@ -2280,5 +2406,79 @@ mod tests {
         let err: Value = serde_json::from_str(&error_result("boom")).unwrap();
         assert_eq!(err["status"], "error");
         assert_eq!(err["message"], "boom");
+    }
+
+    #[test]
+    fn parse_config_reads_known_keys() {
+        let config = parse_config(
+            r#"{"platform":"android","adb":"D:\\platform-tools\\adb.exe","serial":"abc123"}"#,
+        );
+        assert_eq!(config.platform, "android");
+        assert_eq!(config.adb, r"D:\platform-tools\adb.exe");
+        assert_eq!(config.serial, "abc123");
+    }
+
+    #[test]
+    fn parse_config_defaults_on_partial_and_invalid_input() {
+        let partial = parse_config(r#"{"platform":"android"}"#);
+        assert_eq!(partial.platform, "android");
+        assert!(partial.adb.is_empty());
+        assert!(partial.serial.is_empty());
+
+        let empty = parse_config("{}");
+        assert!(empty.platform.is_empty());
+        assert!(empty.adb.is_empty());
+        assert!(empty.serial.is_empty());
+
+        let invalid = parse_config("not json at all");
+        assert!(invalid.platform.is_empty());
+        assert!(invalid.adb.is_empty());
+        assert!(invalid.serial.is_empty());
+    }
+
+    #[test]
+    fn config_key_validation_accepts_only_allowlist() {
+        assert!(valid_config_key("platform"));
+        assert!(valid_config_key("adb"));
+        assert!(valid_config_key("serial"));
+        assert!(!valid_config_key("PLATFORM"));
+        assert!(!valid_config_key("unknown"));
+        assert!(!valid_config_key(""));
+    }
+
+    #[test]
+    fn set_config_value_updates_only_target_key() {
+        let mut config = PhoneConfig::default();
+        set_config_value(&mut config, "platform", "android");
+        set_config_value(&mut config, "adb", "/usr/bin/adb");
+        set_config_value(&mut config, "serial", "emulator-5554");
+        assert_eq!(config.platform, "android");
+        assert_eq!(config.adb, "/usr/bin/adb");
+        assert_eq!(config.serial, "emulator-5554");
+
+        // Unknown keys are a no-op; callers must validate first.
+        set_config_value(&mut config, "bogus", "x");
+        assert_eq!(config.platform, "android");
+        assert_eq!(config.adb, "/usr/bin/adb");
+        assert_eq!(config.serial, "emulator-5554");
+    }
+
+    #[test]
+    fn config_serializes_known_keys() {
+        let config = PhoneConfig {
+            platform: "android".to_string(),
+            adb: "adb".to_string(),
+            serial: "s".to_string(),
+        };
+        let value: Value = serde_json::to_value(&config).unwrap();
+        assert_eq!(value["platform"], "android");
+        assert_eq!(value["adb"], "adb");
+        assert_eq!(value["serial"], "s");
+    }
+
+    #[test]
+    fn version_constant_matches_package_version() {
+        assert_eq!(PHONE_HARNESS_VERSION, env!("CARGO_PKG_VERSION"));
+        assert!(!PHONE_HARNESS_VERSION.is_empty());
     }
 }
