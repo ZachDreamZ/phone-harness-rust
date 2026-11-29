@@ -6,7 +6,7 @@ use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::schemars::JsonSchema;
 use rmcp::transport::stdio;
 use rmcp::{ServiceExt, tool, tool_router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
 use std::process::Command;
@@ -43,7 +43,7 @@ struct Element {
 }
 
 struct InnerState {
-    serial: String,
+    serial: Mutex<String>,
     generation: AtomicU64,
     elements: Mutex<Vec<Element>>,
     action_count: AtomicU64,
@@ -274,7 +274,7 @@ impl PhoneHarness {
         let serial = Self::detect_serial();
         Self {
             inner: Arc::new(InnerState {
-                serial,
+                serial: Mutex::new(serial),
                 generation: AtomicU64::new(0),
                 elements: Mutex::new(Vec::new()),
                 action_count: AtomicU64::new(0),
@@ -290,10 +290,28 @@ impl PhoneHarness {
         }
     }
 
+    fn current_serial(&self) -> String {
+        if let Some(pin) = serial_pin() {
+            return pin;
+        }
+        self.inner
+            .serial
+            .lock()
+            .map(|value| value.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_serial(&self, serial: &str) {
+        if let Ok(mut value) = self.inner.serial.lock() {
+            *value = serial.trim().to_string();
+        }
+    }
+
     fn adb_bytes(&self, args: &[&str]) -> Result<Vec<u8>, String> {
         let mut cmd = Command::new(adb_bin());
-        if !self.inner.serial.is_empty() {
-            cmd.arg("-s").arg(&self.inner.serial);
+        let serial = self.current_serial();
+        if !serial.is_empty() {
+            cmd.arg("-s").arg(&serial);
         }
         cmd.args(args);
         let out = cmd
@@ -307,8 +325,9 @@ impl PhoneHarness {
 
     fn adb_file(&self, args: &[&str]) -> Result<String, String> {
         let mut cmd = Command::new(adb_bin());
-        if !self.inner.serial.is_empty() {
-            cmd.arg("-s").arg(&self.inner.serial);
+        let serial = self.current_serial();
+        if !serial.is_empty() {
+            cmd.arg("-s").arg(&serial);
         }
         cmd.args(args);
         let out = cmd
@@ -391,8 +410,9 @@ impl PhoneHarness {
 
     fn adb(&self, args: &[&str]) -> Result<String, String> {
         let mut cmd = Command::new(adb_bin());
-        if !self.inner.serial.is_empty() {
-            cmd.arg("-s").arg(&self.inner.serial);
+        let serial = self.current_serial();
+        if !serial.is_empty() {
+            cmd.arg("-s").arg(&serial);
         }
         cmd.args(args);
         let out = cmd
@@ -990,6 +1010,290 @@ fn default_fps() -> f64 {
     4.0
 }
 
+// Device lifecycle registry. Small JSON file in the user home, no external store.
+const REGISTRY_DIR: &str = ".phone_harness";
+const REGISTRY_FILE: &str = "devices.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+struct DeviceEntry {
+    serial: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    endpoint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+struct DeviceRegistry {
+    #[serde(default = "registry_version")]
+    version: u32,
+    #[serde(default)]
+    entries: Vec<DeviceEntry>,
+    #[serde(default)]
+    primary: String,
+    #[serde(default)]
+    last_pairing: Option<String>,
+}
+
+fn registry_version() -> u32 {
+    1
+}
+
+impl DeviceRegistry {
+    fn new() -> Self {
+        Self {
+            version: registry_version(),
+            ..Default::default()
+        }
+    }
+
+    fn normalize(mut self) -> Self {
+        let mut seen = HashSet::new();
+        let mut entries = Vec::new();
+        for entry in self.entries.into_iter().rev() {
+            let serial = entry.serial.trim();
+            if !valid_serial(serial) || !seen.insert(serial.to_string()) {
+                continue;
+            }
+            entries.push(DeviceEntry {
+                serial: serial.to_string(),
+                label: entry.label.trim().to_string(),
+                endpoint: entry.endpoint.trim().to_string(),
+            });
+        }
+        entries.reverse();
+        self.entries = entries;
+        self.primary = self.primary.trim().to_string();
+        if !self.primary.is_empty() && !self.entries.iter().any(|e| e.serial == self.primary) {
+            self.primary.clear();
+        }
+        self.last_pairing = self
+            .last_pairing
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        self
+    }
+
+    fn upsert(&mut self, serial: &str, endpoint: &str, label: &str) {
+        let serial = serial.trim().to_string();
+        if serial.is_empty() {
+            return;
+        }
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.serial == serial) {
+            if !endpoint.trim().is_empty() {
+                entry.endpoint = endpoint.trim().to_string();
+            }
+            if !label.trim().is_empty() {
+                entry.label = label.trim().to_string();
+            }
+        } else {
+            self.entries.push(DeviceEntry {
+                serial: serial.clone(),
+                label: label.trim().to_string(),
+                endpoint: endpoint.trim().to_string(),
+            });
+        }
+        if self.primary.is_empty() {
+            self.primary = serial;
+        }
+    }
+
+    fn forget(&mut self, serial: &str) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|entry| entry.serial != serial);
+        let removed = self.entries.len() != before;
+        if self.primary == serial {
+            self.primary = self
+                .entries
+                .first()
+                .map(|entry| entry.serial.clone())
+                .unwrap_or_default();
+        }
+        removed
+    }
+}
+
+fn parse_registry(text: &str) -> DeviceRegistry {
+    match serde_json::from_str::<DeviceRegistry>(text) {
+        Ok(registry) => registry.normalize(),
+        Err(_) => DeviceRegistry::new(),
+    }
+}
+
+fn registry_dir() -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("PHONE_HARNESS_HOME") {
+        let dir = std::path::PathBuf::from(dir);
+        if !dir.as_os_str().is_empty() {
+            return dir;
+        }
+    }
+    for key in ["USERPROFILE", "HOME"] {
+        if let Some(home) = std::env::var_os(key) {
+            let home = std::path::PathBuf::from(home);
+            if !home.as_os_str().is_empty() {
+                return home.join(REGISTRY_DIR);
+            }
+        }
+    }
+    std::env::current_dir()
+        .unwrap_or_else(|_| std::path::PathBuf::from("."))
+        .join(REGISTRY_DIR)
+}
+
+fn registry_path() -> std::path::PathBuf {
+    registry_dir().join(REGISTRY_FILE)
+}
+
+fn load_registry() -> DeviceRegistry {
+    match std::fs::read_to_string(registry_path()) {
+        Ok(text) => parse_registry(&text),
+        Err(_) => DeviceRegistry::new(),
+    }
+}
+
+fn save_registry(registry: &DeviceRegistry) -> Result<(), String> {
+    let path = registry_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create registry directory: {}", e))?;
+    }
+    let text = serde_json::to_string_pretty(registry)
+        .map_err(|e| format!("cannot encode registry: {}", e))?;
+    std::fs::write(&path, text).map_err(|e| format!("cannot write registry: {}", e))
+}
+
+fn valid_port(port: &str) -> bool {
+    port.parse::<u16>().is_ok_and(|value| value > 0)
+}
+
+fn valid_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if host.starts_with('[') && host.ends_with(']') {
+        let inner = &host[1..host.len() - 1];
+        return !inner.is_empty()
+            && inner
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.');
+    }
+    host.chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+}
+
+fn split_host_port(value: &str) -> Option<(&str, &str)> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if value.starts_with('[') {
+        let close = value.find(']')?;
+        if value.as_bytes().get(close + 1) != Some(&b':') {
+            return None;
+        }
+        let host = &value[..=close];
+        let port = &value[close + 2..];
+        if valid_host(host) && valid_port(port) {
+            return Some((host, port));
+        }
+        return None;
+    }
+    let (host, port) = value.rsplit_once(':')?;
+    if valid_host(host) && valid_port(port) {
+        Some((host, port))
+    } else {
+        None
+    }
+}
+
+fn valid_endpoint(value: &str) -> bool {
+    split_host_port(value).is_some()
+}
+
+fn valid_serial(value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 256 || value.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if value.contains(':') {
+        return valid_endpoint(value);
+    }
+    value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn serial_pin() -> Option<String> {
+    for key in ["PHONE_HARNESS_SERIAL", "ANDROID_SERIAL"] {
+        if let Ok(value) = std::env::var(key) {
+            let value = value.trim().to_string();
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_pair_endpoint(requested: &str) -> Result<String, String> {
+    let requested = requested.trim();
+    if requested.is_empty() {
+        return Err("pairing endpoint is required".to_string());
+    }
+    if valid_endpoint(requested) {
+        return Ok(requested.to_string());
+    }
+    let output = Command::new(adb_bin())
+        .arg("mdns")
+        .arg("services")
+        .output()
+        .map_err(|e| format!("adb mdns services failed: {}", e))?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let needle = requested.to_lowercase();
+    for line in text.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let name_match = fields
+            .first()
+            .is_some_and(|field| field.to_lowercase() == needle);
+        let type_match = fields
+            .get(1)
+            .is_some_and(|field| field.to_lowercase().contains(&needle));
+        if !name_match && !type_match {
+            continue;
+        }
+        for field in &fields {
+            if valid_endpoint(field) {
+                return Ok(field.trim().to_string());
+            }
+        }
+    }
+    Err(format!(
+        "cannot resolve '{}' as host:port or discovered mDNS pairing service",
+        requested
+    ))
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct PairParams {
+    endpoint: String,
+    code: String,
+    #[serde(default)]
+    label: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ConnectParams {
+    #[serde(default)]
+    endpoint: Option<String>,
+    #[serde(default)]
+    label: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SerialParams {
+    serial: String,
+}
+
 fn error_result(message: &str) -> String {
     json!({"status": "error", "message": message}).to_string()
 }
@@ -1002,10 +1306,12 @@ fn ok_result(value: Value) -> String {
 impl PhoneHarness {
     #[tool(description = "Return connection status, hardware metadata, and diagnostics")]
     async fn phone_health_check(&self) -> String {
-        let serial = if self.inner.serial.is_empty() {
-            "unspecified".to_string()
+        let active = self.current_serial();
+        let connected = !active.is_empty();
+        let serial = if connected {
+            active
         } else {
-            self.inner.serial.clone()
+            "unspecified".to_string()
         };
         let model = self.shell("getprop ro.product.model").unwrap_or_default();
         let version = self
@@ -1026,7 +1332,7 @@ impl PhoneHarness {
             "os_version": version,
             "screen_resolution": [width, height],
             "battery_level": level,
-            "is_connected": !self.inner.serial.is_empty(),
+            "is_connected": connected,
             "capabilities": ["fast_screencap", "uiautomator_dump", "adb_input"]
         }))
     }
@@ -1920,6 +2226,7 @@ impl PhoneHarness {
 
     #[tool(description = "List connected ADB devices with their state")]
     async fn phone_list_devices(&self) -> String {
+        let selected = self.current_serial();
         let text = Command::new(adb_bin())
             .arg("devices")
             .arg("-l")
@@ -1935,12 +2242,12 @@ impl PhoneHarness {
                     "state": parts[1],
                     "model": parts.iter().find(|p| p.starts_with("model:")).map(|p| &p[6..]).unwrap_or(""),
                     "transport": if parts[0].contains(':') && !line.contains("usb:") { "wifi" } else { "usb" },
-                    "selected": self.inner.serial == parts[0]
+                    "selected": selected == parts[0]
                 }));
             }
         }
         ok_result(json!({
-            "selected": self.inner.serial,
+            "selected": selected,
             "devices": devices,
             "count": devices.len()
         }))
@@ -1976,8 +2283,9 @@ impl PhoneHarness {
     #[tool(description = "Install an APK from a local filesystem path")]
     async fn phone_install_app(&self, Parameters(params): Parameters<InstallParams>) -> String {
         let mut cmd = Command::new(adb_bin());
-        if !self.inner.serial.is_empty() {
-            cmd.arg("-s").arg(&self.inner.serial);
+        let serial = self.current_serial();
+        if !serial.is_empty() {
+            cmd.arg("-s").arg(&serial);
         }
         let out = cmd.arg("install").arg("-r").arg(&params.path).output();
         match out {
@@ -2377,6 +2685,156 @@ impl PhoneHarness {
         }
         result
     }
+
+    #[tool(
+        description = "Pair a wireless Android device by mDNS service name or host:port and pairing code"
+    )]
+    async fn phone_pair(&self, Parameters(params): Parameters<PairParams>) -> String {
+        let endpoint = match resolve_pair_endpoint(&params.endpoint) {
+            Ok(value) => value,
+            Err(e) => return error_result(&e),
+        };
+        let code = params.code.trim();
+        if code.len() < 6 || code.len() > 10 || !code.chars().all(|c| c.is_ascii_digit()) {
+            return error_result("pairing code must be 6 to 10 digits");
+        }
+        let output = Command::new(adb_bin())
+            .arg("pair")
+            .arg(&endpoint)
+            .arg(code)
+            .output();
+        let output = match output {
+            Ok(value) => value,
+            Err(e) => return error_result(&format!("adb pair failed: {}", e)),
+        };
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if !output.status.success() || text.to_lowercase().contains("failed") {
+            return error_result(text.trim());
+        }
+        let mut registry = load_registry();
+        registry.last_pairing = Some(endpoint.clone());
+        registry.upsert(&endpoint, &endpoint, &params.label);
+        if let Err(e) = save_registry(&registry) {
+            return error_result(&e);
+        }
+        ok_result(json!({
+            "paired": endpoint,
+            "next_tool": "phone_connect",
+            "registry": registry_path().to_string_lossy()
+        }))
+    }
+
+    #[tool(
+        description = "Connect to a paired device at host:port and record it in the device registry"
+    )]
+    async fn phone_connect(&self, Parameters(params): Parameters<ConnectParams>) -> String {
+        let endpoint = match params.endpoint {
+            Some(value) if !value.trim().is_empty() => value.trim().to_string(),
+            _ => match load_registry().last_pairing {
+                Some(value) => value,
+                None => return error_result("endpoint required (or pair a device first)"),
+            },
+        };
+        if !valid_endpoint(&endpoint) {
+            return error_result(&format!("invalid endpoint: {}", endpoint));
+        }
+        let output = Command::new(adb_bin())
+            .arg("connect")
+            .arg(&endpoint)
+            .output();
+        let output = match output {
+            Ok(value) => value,
+            Err(e) => return error_result(&format!("adb connect failed: {}", e)),
+        };
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let lowered = text.to_lowercase();
+        let connected = lowered.contains("connected to") || lowered.contains("already connected");
+        if !output.status.success() || lowered.contains("failed to connect") || !connected {
+            return error_result(text.trim());
+        }
+        let mut registry = load_registry();
+        registry.upsert(&endpoint, &endpoint, &params.label);
+        registry.primary = endpoint.clone();
+        if let Err(e) = save_registry(&registry) {
+            return error_result(&e);
+        }
+        let pin = serial_pin();
+        let pinned = pin.is_some_and(|value| value != endpoint);
+        if !pinned {
+            self.set_serial(&endpoint);
+        }
+        ok_result(json!({
+            "connected": endpoint,
+            "active_serial": self.current_serial(),
+            "primary": registry.primary,
+            "registry": registry_path().to_string_lossy(),
+            "env_pin_overrode": pinned
+        }))
+    }
+
+    #[tool(description = "Set the primary device serial used by all other phone tools")]
+    async fn phone_use(&self, Parameters(params): Parameters<SerialParams>) -> String {
+        let serial = params.serial.trim();
+        if !valid_serial(serial) {
+            return error_result(&format!("invalid serial: {}", params.serial));
+        }
+        if let Some(pin) = serial_pin()
+            && pin != serial
+        {
+            return error_result(&format!(
+                "serial pinned by environment ({}={}); unset it to switch",
+                if std::env::var("PHONE_HARNESS_SERIAL").is_ok() {
+                    "PHONE_HARNESS_SERIAL"
+                } else {
+                    "ANDROID_SERIAL"
+                },
+                pin
+            ));
+        }
+        let mut registry = load_registry();
+        registry.upsert(serial, "", "");
+        registry.primary = serial.to_string();
+        if let Err(e) = save_registry(&registry) {
+            return error_result(&e);
+        }
+        self.set_serial(serial);
+        ok_result(json!({
+            "active_serial": self.current_serial(),
+            "primary": registry.primary,
+            "registry": registry_path().to_string_lossy()
+        }))
+    }
+
+    #[tool(description = "Forget a device entry in the registry and stop using it as primary")]
+    async fn phone_forget(&self, Parameters(params): Parameters<SerialParams>) -> String {
+        let serial = params.serial.trim();
+        if serial.is_empty() {
+            return error_result("serial is required");
+        }
+        let mut registry = load_registry();
+        let removed = registry.forget(serial);
+        if let Err(e) = save_registry(&registry) {
+            return error_result(&e);
+        }
+        if self.current_serial() == serial && serial_pin().is_none() {
+            self.set_serial(&registry.primary);
+        }
+        ok_result(json!({
+            "forgot": serial,
+            "removed": removed,
+            "primary": registry.primary,
+            "active_serial": self.current_serial(),
+            "remaining": registry.entries.len()
+        }))
+    }
 }
 
 #[tokio::main]
@@ -2393,7 +2851,7 @@ mod tests {
     fn harness_with(elements: Vec<Element>, generation: u64) -> PhoneHarness {
         PhoneHarness {
             inner: Arc::new(InnerState {
-                serial: "test-serial".to_string(),
+                serial: Mutex::new("test-serial".to_string()),
                 generation: AtomicU64::new(generation),
                 elements: Mutex::new(elements),
                 action_count: AtomicU64::new(0),
@@ -2675,5 +3133,124 @@ mod tests {
         let msg = dump_error_message(DumpFailure::Other, 1, &long);
         assert!(msg.contains('…'));
         assert!(!msg.contains(&"x".repeat(DUMP_DETAIL_LIMIT + 1)));
+    }
+
+    #[test]
+    fn registry_parsing_accepts_entries_and_defaults_missing_fields() {
+        let text = r#"{
+            "version": 1,
+            "entries": [
+                {"serial": "emulator-5554", "label": "usb phone", "endpoint": ""},
+                {"serial": "192.168.1.5:5555", "label": "wifi", "endpoint": "192.168.1.5:5557"}
+            ],
+            "primary": "192.168.1.5:5555",
+            "last_pairing": "192.168.1.5:37317",
+            "extra": true
+        }"#;
+        let registry = parse_registry(text);
+        assert_eq!(registry.version, 1);
+        assert_eq!(registry.entries.len(), 2);
+        assert_eq!(registry.entries[0].serial, "emulator-5554");
+        assert_eq!(registry.entries[1].endpoint, "192.168.1.5:5557");
+        assert_eq!(registry.primary, "192.168.1.5:5555");
+        assert_eq!(registry.last_pairing.as_deref(), Some("192.168.1.5:37317"));
+
+        let sparse = parse_registry(r#"{"entries":[{"serial":"abc123"}]}"#);
+        assert_eq!(sparse.version, 1);
+        assert_eq!(sparse.entries[0].label, "");
+        assert_eq!(sparse.entries[0].endpoint, "");
+        assert_eq!(sparse.primary, "");
+    }
+
+    #[test]
+    fn registry_parsing_recovers_from_bad_input_and_normalizes() {
+        assert_eq!(parse_registry("not json"), DeviceRegistry::new());
+        assert_eq!(parse_registry(""), DeviceRegistry::new());
+        let text = r#"{
+            "entries": [
+                {"serial": "bad serial!", "label": "drop"},
+                {"serial": "abc123", "label": "old"},
+                {"serial": " abc123 ", "label": "new"},
+                {"serial": "ok-456"}
+            ],
+            "primary": "missing-device"
+        }"#;
+        let registry = parse_registry(text);
+        assert_eq!(registry.entries.len(), 2);
+        assert_eq!(registry.entries[0].serial, "abc123");
+        assert_eq!(registry.entries[0].label, "new");
+        assert_eq!(registry.entries[1].serial, "ok-456");
+        assert_eq!(registry.primary, "");
+    }
+
+    #[test]
+    fn registry_upsert_forget_and_round_trip() {
+        let mut registry = DeviceRegistry::new();
+        registry.upsert("abc123", "", "usb");
+        registry.upsert("192.168.1.5:5555", "192.168.1.5:5557", "wifi");
+        assert_eq!(registry.primary, "abc123");
+        registry.upsert("abc123", "", "renamed");
+        assert_eq!(registry.entries.len(), 2);
+        assert_eq!(registry.entries[0].label, "renamed");
+        let encoded = serde_json::to_string(&registry).unwrap();
+        assert_eq!(parse_registry(&encoded), registry);
+        assert!(registry.forget("abc123"));
+        assert!(!registry.forget("abc123"));
+        assert_eq!(registry.primary, "192.168.1.5:5555");
+        assert_eq!(registry.entries.len(), 1);
+    }
+
+    #[test]
+    fn serial_validation_accepts_usb_and_network_ids() {
+        for serial in [
+            "emulator-5554",
+            "0123456789ABCDEF",
+            "abc_123.def",
+            "192.168.1.5:5555",
+            "localhost:5555",
+            "[::1]:5555",
+        ] {
+            assert!(valid_serial(serial), "rejected valid serial {}", serial);
+        }
+    }
+
+    #[test]
+    fn serial_validation_rejects_injection_and_bad_ports() {
+        for serial in [
+            "",
+            " ",
+            "bad serial",
+            "host:0",
+            "host:65536",
+            "host:abc",
+            ":5555",
+            "host:",
+            "a:b:c",
+            "foo/bar",
+            "'; rm -rf /",
+            "[::1]5555",
+            &"x".repeat(257),
+        ] {
+            assert!(!valid_serial(serial), "accepted invalid serial {}", serial);
+        }
+    }
+
+    #[test]
+    fn pair_endpoint_resolves_host_port_without_adb() {
+        assert_eq!(
+            resolve_pair_endpoint(" 192.168.1.5:37317 ").unwrap(),
+            "192.168.1.5:37317"
+        );
+        assert!(resolve_pair_endpoint("").is_err());
+    }
+
+    #[test]
+    fn pin_aware_serial_switching_uses_current_value() {
+        let harness = harness_with(Vec::new(), 0);
+        let initial = serial_pin().unwrap_or_else(|| "test-serial".to_string());
+        assert_eq!(harness.current_serial(), initial);
+        harness.set_serial("emulator-5554");
+        let switched = serial_pin().unwrap_or_else(|| "emulator-5554".to_string());
+        assert_eq!(harness.current_serial(), switched);
     }
 }
