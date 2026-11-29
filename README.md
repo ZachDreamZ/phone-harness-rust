@@ -11,7 +11,7 @@
 ![Rust](https://img.shields.io/badge/Rust-1.88%2B-ff7043?style=for-the-badge&logo=rust)
 ![MCP](https://img.shields.io/badge/MCP-rmcp_3.12-00e5ff?style=for-the-badge)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Android-7c4dff?style=for-the-badge)
-![Tools](https://img.shields.io/badge/Tools-40-ff2d95?style=for-the-badge)
+![Tools](https://img.shields.io/badge/Tools-49-ff2d95?style=for-the-badge)
 
 </div>
 
@@ -26,13 +26,13 @@ It is a native Rust rewrite of the original Python `universal-phone-harness`. Th
 ```
 +----------------+      stdio / MCP       +-------------------+      ADB      +----------------+
 |  MCP client    |  <------------------>  |  phone_harness    |  <-------->  |  Android device|
-|  (OpenCode…)   |   40 tools, JSON-RPC   |  Rust, rmcp 3.12  |   shell I/O  |  USB / WiFi    |
+|  (OpenCode…)   |   49 tools, JSON-RPC   |  Rust, rmcp 3.12  |   shell I/O  |  USB / WiFi    |
 +----------------+                        +-------------------+              +----------------+
 ```
 
 ## Features
 
-- **40 tools** — observation, gestures, app lifecycle, logs, GPS mocking, screen recording, batching, crawling and replay.
+- **49 tools** — observation, gestures, app lifecycle, logs, GPS mocking, screen recording, SMS/call log, file transfer, permissions, batching, crawling and replay.
 - **Generation-gated grounding** — indexed actions require the `observation_generation` returned by `phone_observe`.
 - **No Python required** — a single 5 MB release binary.
 - **Token-bounded output** — compact DOM with interactive-only filtering by default.
@@ -52,12 +52,18 @@ It is a native Rust rewrite of the original Python `universal-phone-harness`. Th
 | Clipboard | `phone_set_clipboard`, `phone_get_clipboard` |
 | Location | `phone_set_location`, `phone_clear_location` |
 | Orientation | `phone_get_orientation`, `phone_set_orientation` |
-| Diagnostics | `phone_get_device_logs`, `phone_efficiency_report` |
+| Diagnostics | `phone_get_device_logs`, `phone_efficiency_report`, `phone_shell`, `phone_setting` |
+| Data | `phone_get_sms`, `phone_get_call_log`, `phone_pull_file`, `phone_push_file`, `phone_grant_permission` |
+| Media | `phone_record_sound`, `phone_launch_activity` |
 | Automation | `phone_batch`, `phone_start_recording`, `phone_stop_recording`, `phone_replay_trace`, `phone_crawl_app` |
 
 ## Install
 
+Official MCP Registry: [`io.github.ZachDreamZ/phone-harness-rust`](https://registry.modelcontextprotocol.io/?search=phone-harness-rust) (latest version `0.2.0`, 49 tools).
+
 crates.io: `cargo install phone_harness_rust`.
+
+Prebuilt `.mcpb` bundle: download `phone-harness-rust.mcpb` from the [v0.2.0 release](https://github.com/ZachDreamZ/phone-harness-rust/releases/tag/v0.2.0) and install it in any MCP client that supports MCPB.
 
 Prebuilt binary: copy `target/release/phone_harness_rust.exe` somewhere stable, then register it with your MCP client.
 
