@@ -105,9 +105,17 @@ On Windows with the MSVC toolchain you need the Visual Studio C++ build tools **
 { "index": 3, "observation_generation": 12 }
 ```
 
+## Device selection and data tools
+
+- `PHONE_HARNESS_SERIAL` (or `ANDROID_SERIAL`) pins one adb device explicitly. With no pin, a single ready device is used; with several, USB (serial without `:`) is preferred over Wi-Fi (`host:port`). `phone_list_devices` reports the selected device and its transport. Multiple Android devices can stay attached at once.
+- `PHONE_HARNESS_ADB` overrides the adb binary. Default is `D:\platform-tools\adb.exe` when present, otherwise `adb` from `PATH`.
+- `phone_get_sms` and `phone_get_call_log` fetch raw provider rows and sort/filter in-process. Results are newest-first and include structured fields; SMS messages also carry an extracted six-digit `code` when present. This avoids device-side `tail`/`grep`, which reads the wrong end of providers that return newest rows first and fails when `grep` finds no match.
+- Accessibility dumps use `/data/local/tmp/phone_harness_dump.xml`, writable on a wider range of Android builds than `/sdcard/...`.
+
 ## Verified on
 
 - Huawei JLN-LX1 (`JLN-LX1`), Android 12, 1080×2388, ADB serial `U4YYD22415503298`.
+- Two devices attached simultaneously: the JLN-LX1 over USB is selected while an MXQ Pro S500 at `192.168.1.22:3222` stays connected over Wi-Fi.
 - Mock GPS provider `oc-mock` confirmed through `dumpsys location`.
 - Screen recording produced a 2.67 s / 254 KB MP4 at 3 fps, verified with `ffprobe`.
 
