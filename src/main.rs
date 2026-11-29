@@ -86,6 +86,10 @@ fn key_code(name: &str) -> Option<i32> {
         "POWER" => Some(26),
         "DELETE" => Some(67),
         "TAB" => Some(61),
+        "RECORD" => Some(208),
+        "HEADSET_HOOK" | "HEADSETHOOK" => Some(79),
+        "CALL" => Some(5),
+        "ENDCALL" => Some(6),
         _ => None,
     }
 }
@@ -528,6 +532,16 @@ struct ActivityParams {
 
 fn default_limit() -> usize {
     20
+}
+
+fn default_record_seconds() -> u64 {
+    8
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct RecordSoundParams {
+    #[serde(default = "default_record_seconds")]
+    seconds: u64,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1195,6 +1209,30 @@ impl PhoneHarness {
             ),
             Err(e) => error_result(&e),
         }
+    }
+
+    #[tool(description = "Record microphone audio with the device sound recorder using media keys")]
+    async fn phone_record_sound(
+        &self,
+        Parameters(params): Parameters<RecordSoundParams>,
+    ) -> String {
+        let start = Instant::now();
+        let launched = self.shell(
+            "am start -n com.huawei.soundrecorder/com.android.soundrecorder.RecordListActivity",
+        );
+        if let Err(e) = launched {
+            return error_result(&e);
+        }
+        std::thread::sleep(Duration::from_millis(800));
+        let _ = self.shell("input keyevent 208");
+        std::thread::sleep(Duration::from_secs(params.seconds.max(1)));
+        let _ = self.shell("input keyevent 208");
+        self.record_action("record_sound", start.elapsed().as_millis() as u64);
+        ok_result(json!({
+            "action": "record_sound",
+            "seconds": params.seconds,
+            "note": "uses Huawei sound recorder and media key 208; verify the saved file on device"
+        }))
     }
 
     #[tool(description = "Capture a phone screenshot to a local file path")]
