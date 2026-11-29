@@ -466,6 +466,64 @@ impl PhoneHarness {
         ))
     }
 
+    async fn observe_fields(&self) -> Result<Observation, String> {
+        let raw = self
+            .phone_observe(Parameters(ObserveParams {
+                filter_interactive_only: false,
+                include_raw_image: false,
+                include_som_image: false,
+            }))
+            .await;
+        let value: Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("observe response parse failed: {}", e))?;
+        if value.get("status").and_then(Value::as_str) != Some("success") {
+            return Err(value
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("observe failed")
+                .to_string());
+        }
+        Ok(Observation {
+            dom: value["result"]["compact_dom"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            package: value["result"]["foreground_app"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+        })
+    }
+
+    async fn swipe_for_scroll(
+        &self,
+        direction: &str,
+        distance: Option<String>,
+        duration_ms: i32,
+    ) -> Result<(), String> {
+        let raw = self
+            .phone_swipe(Parameters(SwipeParams {
+                direction: Some(direction.to_string()),
+                distance,
+                start_x: None,
+                start_y: None,
+                end_x: None,
+                end_y: None,
+                duration_ms,
+            }))
+            .await;
+        let value: Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("swipe response parse failed: {}", e))?;
+        if value.get("status").and_then(Value::as_str) != Some("success") {
+            return Err(value
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("swipe failed")
+                .to_string());
+        }
+        Ok(())
+    }
+
     fn parse_nodes(xml: &str) -> Vec<Element> {
         let attr_re = Regex::new(r#"([a-zA-Z_-]+)="([^"]*)""#).unwrap();
         let bounds_re = Regex::new(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]").unwrap();
@@ -916,6 +974,78 @@ fn default_threshold() -> f64 {
     0.01
 }
 
+fn default_up() -> String {
+    "up".to_string()
+}
+
+fn default_max_scrolls() -> i32 {
+    10
+}
+
+fn default_max_items() -> i32 {
+    50
+}
+
+fn default_stable_polls() -> i32 {
+    2
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ScrollUntilParams {
+    #[serde(default)]
+    text_present: Option<Vec<String>>,
+    #[serde(default)]
+    text_absent: Option<Vec<String>>,
+    #[serde(default)]
+    app_package: Option<String>,
+    #[serde(default = "default_up")]
+    direction: String,
+    #[serde(default)]
+    distance: Option<String>,
+    #[serde(default = "default_duration")]
+    duration_ms: i32,
+    #[serde(default = "default_max_scrolls")]
+    max_scrolls: i32,
+    #[serde(default = "default_timeout")]
+    timeout_ms: i32,
+    #[serde(default = "default_poll")]
+    poll_interval_ms: i32,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ScrollCollectParams {
+    #[serde(default)]
+    stop_text_present: Option<Vec<String>>,
+    #[serde(default)]
+    stop_text_absent: Option<Vec<String>>,
+    #[serde(default)]
+    app_package: Option<String>,
+    #[serde(default = "default_up")]
+    direction: String,
+    #[serde(default)]
+    distance: Option<String>,
+    #[serde(default = "default_duration")]
+    duration_ms: i32,
+    #[serde(default = "default_max_scrolls")]
+    max_scrolls: i32,
+    #[serde(default = "default_timeout")]
+    timeout_ms: i32,
+    #[serde(default = "default_poll")]
+    poll_interval_ms: i32,
+    #[serde(default = "default_max_items")]
+    max_items: i32,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct StableParams {
+    #[serde(default = "default_stable_polls")]
+    stable_polls: i32,
+    #[serde(default = "default_timeout")]
+    timeout_ms: i32,
+    #[serde(default = "default_poll")]
+    poll_interval_ms: i32,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 struct RecordParams {
     output_path: String,
@@ -1235,6 +1365,98 @@ fn serial_pin() -> Option<String> {
     None
 }
 
+const MAX_SCROLLS: i32 = 50;
+const MAX_ITEMS: i32 = 200;
+const MAX_TIMEOUT_MS: i32 = 60_000;
+const MAX_POLL_MS: i32 = 5_000;
+const MAX_STABLE_POLLS: i32 = 20;
+const MAX_STABILITY_POLLS: u32 = 200;
+
+#[derive(Clone, Debug)]
+struct Observation {
+    dom: String,
+    package: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ScrollCondition {
+    text_present: Vec<String>,
+    text_absent: Vec<String>,
+    app_package: Option<String>,
+}
+
+impl ScrollCondition {
+    fn matches(&self, dom: &str, package: &str) -> bool {
+        let haystack = dom.to_lowercase();
+        self.text_present.iter().all(|t| haystack.contains(t))
+            && self.text_absent.iter().all(|t| !haystack.contains(t))
+            && self
+                .app_package
+                .as_ref()
+                .is_none_or(|want| package.eq_ignore_ascii_case(want))
+    }
+}
+
+fn normalize_terms(terms: Option<Vec<String>>) -> Vec<String> {
+    terms
+        .unwrap_or_default()
+        .into_iter()
+        .map(|term| term.trim().to_lowercase())
+        .filter(|term| !term.is_empty())
+        .collect()
+}
+
+fn scroll_direction(value: &str) -> &'static str {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "down" => "down",
+        "left" => "left",
+        "right" => "right",
+        _ => "up",
+    }
+}
+
+fn scroll_distance(value: Option<String>) -> Option<String> {
+    value
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| v == "short" || v == "long")
+}
+
+fn bounded_scrolls(value: i32) -> u32 {
+    value.clamp(1, MAX_SCROLLS) as u32
+}
+
+fn bounded_items(value: i32) -> usize {
+    value.clamp(1, MAX_ITEMS) as usize
+}
+
+fn bounded_timeout(value: i32) -> Duration {
+    Duration::from_millis(value.clamp(1, MAX_TIMEOUT_MS) as u64)
+}
+
+fn bounded_poll(value: i32) -> Duration {
+    Duration::from_millis(value.clamp(1, MAX_POLL_MS) as u64)
+}
+
+fn scroll_stop_reason(
+    scrolls: u32,
+    max_scrolls: u32,
+    elapsed: Duration,
+    timeout: Duration,
+    collected: usize,
+    max_items: Option<usize>,
+) -> Option<&'static str> {
+    if max_items.is_some_and(|limit| collected >= limit) {
+        return Some("max_items");
+    }
+    if scrolls >= max_scrolls {
+        return Some("max_scrolls");
+    }
+    if elapsed >= timeout {
+        return Some("timeout");
+    }
+    None
+}
+
 fn resolve_pair_endpoint(requested: &str) -> Result<String, String> {
     let requested = requested.trim();
     if requested.is_empty() {
@@ -1292,6 +1514,26 @@ struct ConnectParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct SerialParams {
     serial: String,
+}
+
+fn labels_from_dom(dom: &str) -> Vec<String> {
+    dom.lines()
+        .filter_map(|line| {
+            let start = line.find(" \"")? + 2;
+            let rest = &line[start..];
+            let end = rest.find("\" {")?;
+            let label = &rest[..end];
+            (!label.is_empty()).then(|| label.to_string())
+        })
+        .collect()
+}
+
+fn stability_update(previous: &str, current: &str, consecutive: u32, required: u32) -> (u32, bool) {
+    if current != previous {
+        return (0, false);
+    }
+    let next = consecutive + 1;
+    (next, next >= required)
 }
 
 fn error_result(message: &str) -> String {
@@ -1593,6 +1835,121 @@ impl PhoneHarness {
                 return ok_result(json!({"met": false, "timeout_ms": params.timeout_ms}));
             }
             tokio::time::sleep(Duration::from_millis(params.poll_interval_ms.max(1) as u64)).await;
+        }
+    }
+
+    #[tool(description = "Scroll with bounded steps until text or app conditions match")]
+    async fn phone_scroll_until(
+        &self,
+        Parameters(params): Parameters<ScrollUntilParams>,
+    ) -> String {
+        let condition = ScrollCondition {
+            text_present: normalize_terms(params.text_present),
+            text_absent: normalize_terms(params.text_absent),
+            app_package: params.app_package.map(|p| p.trim().to_string()),
+        };
+        let direction = scroll_direction(&params.direction);
+        let distance = scroll_distance(params.distance);
+        let duration_ms = params.duration_ms.clamp(0, 5000);
+        let max_scrolls = bounded_scrolls(params.max_scrolls);
+        let timeout = bounded_timeout(params.timeout_ms);
+        let poll = bounded_poll(params.poll_interval_ms);
+        let started = Instant::now();
+        let mut scrolls = 0u32;
+        loop {
+            let observation = match self.observe_fields().await {
+                Ok(value) => value,
+                Err(e) => return error_result(&e),
+            };
+            if condition.matches(&observation.dom, &observation.package) {
+                return ok_result(json!({
+                    "met": true,
+                    "scrolls": scrolls,
+                    "foreground_app": observation.package,
+                    "elapsed_ms": started.elapsed().as_millis() as u64
+                }));
+            }
+            if let Some(reason) =
+                scroll_stop_reason(scrolls, max_scrolls, started.elapsed(), timeout, 0, None)
+            {
+                return ok_result(json!({
+                    "met": false,
+                    "reason": reason,
+                    "scrolls": scrolls,
+                    "timeout_ms": timeout.as_millis() as u64
+                }));
+            }
+            if let Err(e) = self
+                .swipe_for_scroll(direction, distance.clone(), duration_ms)
+                .await
+            {
+                return error_result(&e);
+            }
+            scrolls += 1;
+            tokio::time::sleep(poll).await;
+        }
+    }
+
+    #[tool(description = "Collect visible text across bounded scrolls with a stop condition")]
+    async fn phone_scroll_collect(
+        &self,
+        Parameters(params): Parameters<ScrollCollectParams>,
+    ) -> String {
+        let stop = ScrollCondition {
+            text_present: normalize_terms(params.stop_text_present),
+            text_absent: normalize_terms(params.stop_text_absent),
+            app_package: params.app_package.map(|p| p.trim().to_string()),
+        };
+        let direction = scroll_direction(&params.direction);
+        let distance = scroll_distance(params.distance);
+        let duration_ms = params.duration_ms.clamp(0, 5000);
+        let max_scrolls = bounded_scrolls(params.max_scrolls);
+        let max_items = bounded_items(params.max_items);
+        let timeout = bounded_timeout(params.timeout_ms);
+        let poll = bounded_poll(params.poll_interval_ms);
+        let started = Instant::now();
+        let mut scrolls = 0u32;
+        let mut collected: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        loop {
+            let observation = match self.observe_fields().await {
+                Ok(value) => value,
+                Err(e) => return error_result(&e),
+            };
+            for label in labels_from_dom(&observation.dom) {
+                if seen.insert(label.to_lowercase()) {
+                    collected.push(label);
+                }
+            }
+            let reason = if stop.matches(&observation.dom, &observation.package) {
+                Some("condition")
+            } else {
+                scroll_stop_reason(
+                    scrolls,
+                    max_scrolls,
+                    started.elapsed(),
+                    timeout,
+                    collected.len(),
+                    Some(max_items),
+                )
+            };
+            if let Some(reason) = reason {
+                return ok_result(json!({
+                    "items": collected,
+                    "count": collected.len(),
+                    "scrolls": scrolls,
+                    "reason": reason,
+                    "elapsed_ms": started.elapsed().as_millis() as u64
+                }));
+            }
+            if let Err(e) = self
+                .swipe_for_scroll(direction, distance.clone(), duration_ms)
+                .await
+            {
+                return error_result(&e);
+            }
+            scrolls += 1;
+            tokio::time::sleep(poll).await;
         }
     }
 
@@ -2040,6 +2397,56 @@ impl PhoneHarness {
             "method": "ui_hierarchy_stability",
             "note": "DOM-based approximation; perceptual image diff not implemented in Rust build"
         }))
+    }
+
+    #[tool(description = "Wait for the observed DOM to stay unchanged for bounded polls")]
+    async fn phone_wait_stable(&self, Parameters(params): Parameters<StableParams>) -> String {
+        let required = params.stable_polls.clamp(1, MAX_STABLE_POLLS) as u32;
+        let timeout = bounded_timeout(params.timeout_ms);
+        let poll = bounded_poll(params.poll_interval_ms);
+        let started = Instant::now();
+        let mut previous = match self.observe_fields().await {
+            Ok(value) => value,
+            Err(e) => return error_result(&e),
+        };
+        let mut consecutive = 0u32;
+        let mut polls = 0u32;
+        loop {
+            if polls >= MAX_STABILITY_POLLS {
+                return ok_result(json!({
+                    "stable": false,
+                    "reason": "poll_limit",
+                    "polls": polls,
+                    "elapsed_ms": started.elapsed().as_millis() as u64
+                }));
+            }
+            tokio::time::sleep(poll).await;
+            let current = match self.observe_fields().await {
+                Ok(value) => value,
+                Err(e) => return error_result(&e),
+            };
+            polls += 1;
+            let (next, stable) =
+                stability_update(&previous.dom, &current.dom, consecutive, required);
+            consecutive = next;
+            if stable {
+                return ok_result(json!({
+                    "stable": true,
+                    "method": "compact_dom",
+                    "polls": polls,
+                    "elapsed_ms": started.elapsed().as_millis() as u64
+                }));
+            }
+            if started.elapsed() >= timeout {
+                return ok_result(json!({
+                    "stable": false,
+                    "reason": "timeout",
+                    "polls": polls,
+                    "elapsed_ms": started.elapsed().as_millis() as u64
+                }));
+            }
+            previous = current;
+        }
     }
 
     #[tool(description = "Start recording interaction steps to a JSONL trace file")]
@@ -3073,6 +3480,78 @@ mod tests {
     }
 
     #[test]
+    fn scroll_condition_matches_present_absent_and_package() {
+        let condition = ScrollCondition {
+            text_present: normalize_terms(Some(vec![" continue ".to_string()])),
+            text_absent: normalize_terms(Some(vec!["Error".to_string()])),
+            app_package: Some("com.example.app".to_string()),
+        };
+        assert!(condition.matches("A Continue button", "COM.EXAMPLE.APP"));
+        assert!(!condition.matches("a Continue error", "com.example.app"));
+        assert!(!condition.matches("nothing here", "com.example.app"));
+        assert!(!condition.matches("a Continue button", "com.other.app"));
+    }
+
+    #[test]
+    fn empty_terms_are_ignored_by_matching() {
+        assert!(normalize_terms(Some(vec![String::new(), "  ".to_string()])).is_empty());
+        let condition = ScrollCondition {
+            text_present: normalize_terms(Some(vec!["go".to_string(), " ".to_string()])),
+            ..ScrollCondition::default()
+        };
+        assert!(condition.matches("GO!", ""));
+        assert!(!condition.matches("stop", ""));
+    }
+
+    #[test]
+    fn scroll_stop_reason_covers_budget_and_timeout() {
+        assert_eq!(
+            scroll_stop_reason(
+                10,
+                10,
+                Duration::from_millis(10),
+                Duration::from_secs(5),
+                0,
+                None
+            ),
+            Some("max_scrolls")
+        );
+        assert_eq!(
+            scroll_stop_reason(
+                0,
+                10,
+                Duration::from_secs(6),
+                Duration::from_secs(5),
+                0,
+                None
+            ),
+            Some("timeout")
+        );
+        assert_eq!(
+            scroll_stop_reason(
+                2,
+                10,
+                Duration::from_millis(1),
+                Duration::from_secs(5),
+                50,
+                Some(50)
+            ),
+            Some("max_items")
+        );
+        assert_eq!(
+            scroll_stop_reason(
+                2,
+                10,
+                Duration::from_millis(1),
+                Duration::from_secs(5),
+                0,
+                None
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn classify_dump_attempt_rejects_empty_or_stale_xml() {
         assert_eq!(
             classify_dump_attempt(Ok("UI hierchary dumped to: file"), ""),
@@ -3252,5 +3731,38 @@ mod tests {
         harness.set_serial("emulator-5554");
         let switched = serial_pin().unwrap_or_else(|| "emulator-5554".to_string());
         assert_eq!(harness.current_serial(), switched);
+    }
+
+    #[test]
+    fn scroll_inputs_are_bounded_and_normalized() {
+        assert_eq!(bounded_scrolls(-4), 1);
+        assert_eq!(bounded_scrolls(999), MAX_SCROLLS as u32);
+        assert_eq!(bounded_items(0), 1);
+        assert_eq!(bounded_timeout(-1), Duration::from_millis(1));
+        assert_eq!(bounded_timeout(999_999), Duration::from_millis(60_000));
+        assert_eq!(bounded_poll(0), Duration::from_millis(1));
+        assert_eq!(scroll_direction("DOWN"), "down");
+        assert_eq!(scroll_direction("sideways"), "up");
+        assert_eq!(
+            scroll_distance(Some(" LONG ".to_string())),
+            Some("long".to_string())
+        );
+        assert_eq!(scroll_distance(Some("far".to_string())), None);
+    }
+
+    #[test]
+    fn labels_from_dom_extracts_visible_text() {
+        let dom = "[1] TextView \"Continue\" {0,0,50,20} [clickable]\n\
+                   [2] EditText \"\" {0,20,50,60} [editable]\n\
+                   [3] Button \"Sign in\" {0,60,50,80} []";
+        assert_eq!(labels_from_dom(dom), vec!["Continue", "Sign in"]);
+    }
+
+    #[test]
+    fn stability_update_tracks_consecutive_equal_observations() {
+        assert_eq!(stability_update("same", "other", 3, 2), (0, false));
+        assert_eq!(stability_update("same", "same", 0, 2), (1, false));
+        assert_eq!(stability_update("same", "same", 1, 2), (2, true));
+        assert_eq!(stability_update("same", "same", 0, 1), (1, true));
     }
 }
