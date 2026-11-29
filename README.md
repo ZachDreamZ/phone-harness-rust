@@ -6,12 +6,12 @@
 
 # PHONE HARNESS
 
-**A 63-tool Rust MCP server for real Android devices — built on `rmcp`, driven by ADB, zero Python runtime.**
+**A 64-tool Rust MCP server for real Android devices — built on `rmcp`, driven by ADB, zero Python runtime.**
 
 ![Rust](https://img.shields.io/badge/Rust-1.88%2B-ff7043?style=for-the-badge&logo=rust)
 ![MCP](https://img.shields.io/badge/MCP-rmcp_3.12-00e5ff?style=for-the-badge)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Android-7c4dff?style=for-the-badge)
-![Tools](https://img.shields.io/badge/Tools-63-ff2d95?style=for-the-badge)
+![Tools](https://img.shields.io/badge/Tools-64-ff2d95?style=for-the-badge)
 
 </div>
 
@@ -26,16 +26,16 @@ It is a native Rust rewrite of the original Python `universal-phone-harness`. Th
 ```
 +----------------+      stdio / MCP       +-------------------+      ADB      +----------------+
 |  MCP client    |  <------------------>  |  phone_harness    |  <-------->  |  Android device|
-|  (OpenCode…)   |   63 tools, JSON-RPC   |  Rust, rmcp 3.12  |   shell I/O  |  USB / WiFi    |
+|  (OpenCode…)   |   64 tools, JSON-RPC   |  Rust, rmcp 3.12  |   shell I/O  |  USB / WiFi    |
 +----------------+                        +-------------------+              +----------------+
 ```
 
 ## Features
 
-- **63 tools** — observation, gestures, app lifecycle, logs, GPS mocking, screen recording, SMS/call log, file transfer, permissions, batching, crawling and replay, wireless device lifecycle, semantic scrolling, cloud lifecycle and configuration.
+- **64 tools** — observation, gestures, app lifecycle, logs, GPS mocking, screen recording, SMS/call log, file transfer, permissions, batching, crawling and replay, wireless device lifecycle, semantic scrolling, OCR text extraction, cloud lifecycle and configuration.
 - **Generation-gated grounding** — indexed actions require the `observation_generation` returned by `phone_observe`.
 - **Serialized device access** — a process-wide lock gate serializes ADB work across concurrent MCP calls; `phone_wake` wakes a sleeping or locked screen before observation.
-- **Resilient observation** — transient `uiautomator` dump failures are retried; when the hierarchy has no usable text, observation falls back to OCR.
+- **Resilient observation** — transient `uiautomator` dump failures are retried; `phone_ocr_screen` reads word boxes with local Tesseract, and `phone_observe` has an opt-in `ocr_fallback` for accessibility hierarchies with no text.
 - **No Python required** — a single 5 MB release binary.
 - **Token-bounded output** — compact DOM with interactive-only filtering by default.
 - **Session recording** — interaction traces as JSONL, replayable with text re-grounding.
@@ -46,9 +46,9 @@ It is a native Rust rewrite of the original Python `universal-phone-harness`. Th
 
 | Group | Tools |
 |---|---|
-| Observe & assert | `phone_observe`, `phone_assert_state`, `phone_wait_for`, `phone_wait_for_settle`, `phone_wait_stable`, `phone_health_check` |
+| Observe & assert | `phone_observe`, `phone_ocr_screen`, `phone_assert_state`, `phone_wait_for`, `phone_wait_for_settle`, `phone_wait_stable`, `phone_health_check` |
 | Input | `phone_tap`, `phone_type`, `phone_swipe`, `phone_drag`, `phone_press_key`, `phone_long_press`, `phone_double_tap` |
-| Navigation | `phone_open_app`, `phone_open_url`, `phone_open_settings`, `phone_dismiss_dialog`, `phone_scroll_until`, `phone_collect` |
+| Navigation | `phone_open_app`, `phone_open_url`, `phone_open_settings`, `phone_dismiss_dialog`, `phone_scroll_until`, `phone_scroll_collect` |
 | Screen | `phone_save_screenshot`, `phone_take_screenshot`, `phone_start_screen_recording`, `phone_stop_screen_recording` |
 | Apps | `phone_list_devices`, `phone_list_apps`, `phone_get_foreground_app`, `phone_terminate_app`, `phone_install_app`, `phone_uninstall_app`, `phone_clear_app_data` |
 | Device lifecycle | `phone_wake`, `phone_pair`, `phone_connect`, `phone_use`, `phone_forget` |
@@ -59,10 +59,10 @@ It is a native Rust rewrite of the original Python `universal-phone-harness`. Th
 | Data | `phone_get_sms`, `phone_get_call_log`, `phone_pull_file`, `phone_push_file`, `phone_grant_permission` |
 | Media | `phone_record_sound`, `phone_launch_activity` |
 | Cloud | `phone_cloud_status`, `phone_cloud_start`, `phone_cloud_stop` |
-| Config | `phone_config_get`, `phone_config_set`, `phone_config_update_check` |
+| Config | `phone_config_get`, `phone_config_set`, `phone_update_check` |
 | Automation | `phone_batch`, `phone_start_recording`, `phone_stop_recording`, `phone_replay_trace`, `phone_crawl_app` |
 
-`phone_observe` is accessibility-first: it reads the `uiautomator` hierarchy and falls back to OCR text when the hierarchy yields nothing usable. OCR is a fallback inside observation, not a separate tool.
+`phone_observe` is accessibility-first: it reads the `uiautomator` hierarchy and reports an `ocr_fallback` result. OCR is also exposed as its own tool, `phone_ocr_screen`.
 
 ## Install
 
@@ -120,11 +120,10 @@ All ADB-backed work passes through a process-wide lock gate. Concurrent MCP call
 
 ## Observation fallback chain
 
-1. The accessibility dump runs first. A transient `uiautomator` failure — empty or malformed XML, a device-side error, or a dump that disappears before it is read — is retried rather than returned as an empty hierarchy. An exhausted retry returns an error, not a silent blank observation.
-2. If the hierarchy is valid but carries no usable text (canvas-rendered UI, custom drawing surfaces), observation falls back to OCR over a screenshot. OCR results are surfaced as text in the same compact DOM and carry a fresh `observation_generation`, so index-based actions stay generation-gated across the fallback.
-3. OCR needs real pixels. A `FLAG_SECURE` window produces no pixels for either screenshot or OCR; the fallback cannot recover text from such a surface.
-
-The retry and OCR paths are internal to `phone_observe`; no extra tool call is needed to trigger them.
+1. The accessibility dump runs first, with bounded retries for transient `uiautomator` failures (idle device or empty XML). Exhausted retries return a clear error, not a silent blank hierarchy.
+2. `phone_ocr_screen` is a standalone tool: it captures the screen (or uses a supplied image path) and returns word-level text boxes with `min_confidence` (default 20). It uses a local Tesseract binary found on `PATH` or at `PHONE_HARNESS_TESSERACT`, with `eng` language data, and needs writable temp space. With no usable engine it returns a structured `unsupported` error plus an install hint instead of empty text.
+3. `phone_observe` also accepts an opt-in `ocr_fallback` flag, off by default. When enabled and the accessibility hierarchy has no text, it runs the same OCR path and reports `ocr_fallback` (`attempted`, `used`, `reason`, `image_path`, `text_boxes`, `count`) alongside the compact DOM and a fresh `observation_generation`. When the flag is off, the result reports `attempted: false`.
+4. OCR needs real pixels. A `FLAG_SECURE` window produces no image data; neither screenshot nor OCR can read text from such a surface.
 
 ## Wireless device lifecycle
 
@@ -138,7 +137,7 @@ Selection still follows the rules below: an explicit `PHONE_HARNESS_SERIAL` / `A
 ## Semantic scroll helpers
 
 - `phone_scroll_until` scrolls repeatedly until a target text/selector appears, bounding the number of swipes so a missing target cannot loop forever.
-- `phone_collect` gathers matching nodes across successive scroll steps into one result set — useful for long lists that render only visible rows.
+- `phone_scroll_collect` gathers matching nodes across successive scroll steps into one result set — useful for long lists that render only visible rows.
 - `phone_wait_stable` waits for the hierarchy to settle before acting, complementing `phone_wait_for_settle`.
 
 All three take fresh observations as they go; re-observe after any of them before issuing an indexed action.
@@ -147,7 +146,7 @@ All three take fresh observations as they go; re-observe after any of them befor
 
 - `phone_cloud_status` reports the current cloud session state.
 - `phone_cloud_start` starts a cloud session; `phone_cloud_stop` ends it.
-- `phone_config_get` reads a configuration value, `phone_config_set` writes one, and `phone_config_update_check` checks for a newer release.
+- `phone_config_get` reads a configuration value, `phone_config_set` writes one, and `phone_update_check` checks for a newer release.
 
 These tools operate on the server configuration and cloud session; they do not change Android device settings (`phone_setting`) or the pinned device selection.
 
@@ -169,7 +168,7 @@ These tools operate on the server configuration and cloud session; they do not c
 
 - `phone_wait_for_settle` and `phone_wait_stable` use UI-hierarchy stability, not perceptual image diff.
 - `phone_save_screenshot` writes a raw framebuffer PNG; the SoM overlay is not implemented. Windows marked `FLAG_SECURE` (banking/payment apps, some lock screens) return no pixels, so neither screenshot nor the OCR fallback can read them.
-- `uiautomator` retry handles transient dump failures only; a permanently broken accessibility service still yields an error. OCR fallback depends on the device's installed language data and readable fonts, and is slower than the hierarchy path.
+- `uiautomator` retry handles transient idle/empty dumps only; a permanently broken accessibility service still yields an error. OCR needs a local Tesseract binary with `eng` data and writable temp space, is opt-in inside `phone_observe`, and is slower than the hierarchy path.
 - `phone_set_orientation` changes the `user_rotation` setting; it does not physically rotate the device, and some real devices ignore the setting.
 - `phone_set_location` installs a mock location provider; it does not override GNSS hardware.
 - `phone_replay_trace` and `phone_crawl_app` are simplified versions of their Python counterparts.
