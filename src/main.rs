@@ -130,6 +130,23 @@ impl PhoneHarness {
         Ok(out.stdout)
     }
 
+    fn adb_file(&self, args: &[&str]) -> Result<String, String> {
+        let mut cmd = Command::new(ADB);
+        if !self.inner.serial.is_empty() {
+            cmd.arg("-s").arg(&self.inner.serial);
+        }
+        cmd.args(args);
+        let out = cmd
+            .output()
+            .map_err(|e| format!("adb spawn failed: {}", e))?;
+        let stdout = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim_end().to_string();
+            return Err(if stderr.is_empty() { stdout } else { stderr });
+        }
+        Ok(stdout)
+    }
+
     fn record_action(&self, action: &str, latency_ms: u64) {
         self.inner.action_count.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut times) = self.inner.latencies.lock() {
@@ -507,6 +524,42 @@ struct ActivityParams {
     uri: Option<String>,
     #[serde(default)]
     component: Option<String>,
+}
+
+fn default_limit() -> usize {
+    20
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SmsParams {
+    #[serde(default = "default_limit")]
+    limit: usize,
+    #[serde(default)]
+    filter: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct CallLogParams {
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct PullParams {
+    remote: String,
+    local: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct PushParams {
+    local: String,
+    remote: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct PermissionParams {
+    package: String,
+    permission: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1073,6 +1126,72 @@ impl PhoneHarness {
         match result {
             Ok(out) => ok_result(
                 json!({"action": "launch_activity", "foreground_app": self.foreground_package(), "output": out}),
+            ),
+            Err(e) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Read recent SMS messages from the inbox")]
+    async fn phone_get_sms(&self, Parameters(params): Parameters<SmsParams>) -> String {
+        let mut command = format!(
+            "content query --uri content://sms/inbox --projection address:body:date | tail -{}",
+            params.limit.max(1)
+        );
+        if let Some(filter) = &params.filter {
+            command.push_str(" | grep -i ");
+            command.push_str(&shell_quote(filter));
+        }
+        match self.shell(&command) {
+            Ok(out) => ok_result(json!({"limit": params.limit, "messages": out})),
+            Err(e) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Read recent call log entries")]
+    async fn phone_get_call_log(&self, Parameters(params): Parameters<CallLogParams>) -> String {
+        let command = format!(
+            "content query --uri content://call_log/calls --projection number:duration:type:date | tail -{}",
+            params.limit.max(1)
+        );
+        match self.shell(&command) {
+            Ok(out) => ok_result(json!({"limit": params.limit, "calls": out})),
+            Err(e) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Pull a file from the device to a local path")]
+    async fn phone_pull_file(&self, Parameters(params): Parameters<PullParams>) -> String {
+        match self.adb_file(&["pull", &params.remote, &params.local]) {
+            Ok(out) => {
+                ok_result(json!({"remote": params.remote, "local": params.local, "output": out}))
+            }
+            Err(e) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Push a local file to the device")]
+    async fn phone_push_file(&self, Parameters(params): Parameters<PushParams>) -> String {
+        match self.adb_file(&["push", &params.local, &params.remote]) {
+            Ok(out) => {
+                ok_result(json!({"local": params.local, "remote": params.remote, "output": out}))
+            }
+            Err(e) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Grant a runtime permission to an app package")]
+    async fn phone_grant_permission(
+        &self,
+        Parameters(params): Parameters<PermissionParams>,
+    ) -> String {
+        let command = format!(
+            "pm grant {} {}",
+            shell_quote(&params.package),
+            shell_quote(&params.permission)
+        );
+        match self.shell(&command) {
+            Ok(_) => ok_result(
+                json!({"package": params.package, "permission": params.permission, "granted": true}),
             ),
             Err(e) => error_result(&e),
         }
