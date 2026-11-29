@@ -423,6 +423,67 @@ impl PhoneHarness {
         }
         Err("no target: provide index, text, or x/y".to_string())
     }
+
+    fn ocr_capture_and_read(
+        &self,
+        image_path: Option<String>,
+        min_confidence: i32,
+    ) -> Result<(String, Vec<OcrBox>), OcrError> {
+        let bin = ocr_gate(detect_tesseract())?;
+        let path = match image_path {
+            Some(value) if !value.trim().is_empty() => value,
+            _ => {
+                let bytes = self
+                    .adb_bytes(&["exec-out", "screencap", "-p"])
+                    .map_err(|e| OcrError::Failed {
+                        reason: format!("screencap failed: {}", e),
+                    })?;
+                if bytes.len() < 100 {
+                    return Err(OcrError::Failed {
+                        reason:
+                            "screencap returned no image data (secure window or unsupported device)"
+                                .to_string(),
+                    });
+                }
+                let dir = std::env::temp_dir().join("phone_harness_ocr");
+                std::fs::create_dir_all(&dir).map_err(|e| OcrError::Failed {
+                    reason: format!("cannot create OCR directory: {}", e),
+                })?;
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis();
+                let saved = dir.join(format!("screen_{}.png", stamp));
+                std::fs::write(&saved, &bytes).map_err(|e| OcrError::Failed {
+                    reason: format!("cannot write OCR screencap: {}", e),
+                })?;
+                saved.to_string_lossy().to_string()
+            }
+        };
+        if !std::path::Path::new(&path).is_file() {
+            return Err(OcrError::Failed {
+                reason: format!("image path is not a file: {}", path),
+            });
+        }
+        let output_base = format!("{}.ocrout", path);
+        let args = tesseract_tsv_args(&path, &output_base, "eng");
+        let out = Command::new(&bin)
+            .args(&args)
+            .output()
+            .map_err(|e| OcrError::Failed {
+                reason: format!("tesseract spawn failed: {}", e),
+            })?;
+        if !out.status.success() {
+            return Err(OcrError::Failed {
+                reason: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            });
+        }
+        let tsv_path = format!("{}.tsv", output_base);
+        let tsv = std::fs::read_to_string(&tsv_path).map_err(|e| OcrError::Failed {
+            reason: format!("cannot read tesseract TSV output: {}", e),
+        })?;
+        Ok((path, parse_tesseract_tsv(&tsv, min_confidence)))
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -433,6 +494,9 @@ struct ObserveParams {
     include_raw_image: bool,
     #[serde(default)]
     include_som_image: bool,
+    // Offline Tesseract fallback when the accessibility tree carries no text.
+    #[serde(default)]
+    ocr_fallback: bool,
 }
 
 fn default_true() -> bool {
@@ -632,6 +696,16 @@ struct ScreenshotParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct OcrParams {
+    // Use an existing image; when omitted, a fresh screencap is captured.
+    #[serde(default)]
+    image_path: Option<String>,
+    // Drop Tesseract words below this confidence (0-100).
+    #[serde(default)]
+    min_confidence: Option<i32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct DismissParams {
     #[serde(default = "default_deny")]
     action: String,
@@ -798,6 +872,139 @@ fn ok_result(value: Value) -> String {
     json!({"status": "success", "result": value}).to_string()
 }
 
+const OCR_INSTALL_HINT: &str = "Install Tesseract OCR locally (Windows: winget install --id UB.Mannheim.TesseractOCR, macOS: brew install tesseract, Debian/Ubuntu: apt install tesseract-ocr), or set PHONE_HARNESS_TESSERACT to a tesseract binary path.";
+
+#[derive(Debug)]
+enum OcrError {
+    Unsupported { reason: String },
+    Failed { reason: String },
+}
+
+impl OcrError {
+    fn to_json(&self) -> Value {
+        match self {
+            OcrError::Unsupported { reason } => json!({
+                "status": "error",
+                "error": "unsupported",
+                "capability": "ocr",
+                "engine": "tesseract",
+                "message": format!("OCR unavailable: {}", reason),
+                "install_hint": OCR_INSTALL_HINT
+            }),
+            OcrError::Failed { reason } => json!({
+                "status": "error",
+                "error": "failed",
+                "capability": "ocr",
+                "engine": "tesseract",
+                "message": reason
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct OcrBox {
+    text: String,
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+    confidence: i32,
+}
+
+fn tesseract_bin() -> String {
+    if let Ok(value) = std::env::var("PHONE_HARNESS_TESSERACT") {
+        let value = value.trim();
+        if !value.is_empty() {
+            return value.to_string();
+        }
+    }
+    "tesseract".to_string()
+}
+
+fn probe_tesseract(bin: &str) -> bool {
+    Command::new(bin)
+        .arg("--version")
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
+fn detect_tesseract() -> Option<String> {
+    let bin = tesseract_bin();
+    if probe_tesseract(&bin) {
+        Some(bin)
+    } else {
+        None
+    }
+}
+
+fn ocr_gate(detected: Option<String>) -> Result<String, OcrError> {
+    detected.ok_or_else(|| OcrError::Unsupported {
+        reason: format!(
+            "tesseract binary '{}' is not installed or not runnable",
+            tesseract_bin()
+        ),
+    })
+}
+
+fn tesseract_tsv_args(image_path: &str, output_base: &str, lang: &str) -> Vec<String> {
+    vec![
+        image_path.to_string(),
+        output_base.to_string(),
+        "-l".to_string(),
+        lang.to_string(),
+        "--psm".to_string(),
+        "11".to_string(),
+        "tsv".to_string(),
+    ]
+}
+
+fn parse_tesseract_tsv(tsv: &str, min_confidence: i32) -> Vec<OcrBox> {
+    let mut boxes = Vec::new();
+    for line in tsv.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        // Word rows are level 5; the header and block/line rows are not boxes.
+        if cols.len() < 12 || cols[0].trim() != "5" {
+            continue;
+        }
+        let confidence = match cols[10].trim().parse::<i32>() {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let text = cols[11].trim();
+        if text.is_empty() || confidence < min_confidence {
+            continue;
+        }
+        boxes.push(OcrBox {
+            text: text.to_string(),
+            left: cols[6].trim().parse::<i32>().unwrap_or(0),
+            top: cols[7].trim().parse::<i32>().unwrap_or(0),
+            width: cols[8].trim().parse::<i32>().unwrap_or(0),
+            height: cols[9].trim().parse::<i32>().unwrap_or(0),
+            confidence,
+        });
+    }
+    boxes
+}
+
+fn ocr_boxes_to_json(boxes: &[OcrBox]) -> Vec<Value> {
+    boxes
+        .iter()
+        .map(|b| {
+            json!({
+                "text": b.text,
+                "left": b.left,
+                "top": b.top,
+                "width": b.width,
+                "height": b.height,
+                "bounds": [b.left, b.top, b.left + b.width, b.top + b.height],
+                "confidence": b.confidence
+            })
+        })
+        .collect()
+}
+
 #[tool_router(server_handler)]
 impl PhoneHarness {
     #[tool(description = "Return connection status, hardware metadata, and diagnostics")]
@@ -841,6 +1048,29 @@ impl PhoneHarness {
         let dom = Self::compact_dom(&nodes, params.filter_interactive_only);
         *self.inner.elements.lock().unwrap() = nodes.clone();
         let generation_number = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let accessibility_text_empty = !nodes
+            .iter()
+            .any(|node| !node.text.trim().is_empty() || !node.desc.trim().is_empty());
+        let ocr = if params.ocr_fallback && accessibility_text_empty {
+            match self.ocr_capture_and_read(None, 20) {
+                Ok((image_path, boxes)) => json!({
+                    "attempted": true,
+                    "used": true,
+                    "reason": "accessibility text empty",
+                    "image_path": image_path,
+                    "text_boxes": ocr_boxes_to_json(&boxes),
+                    "count": boxes.len()
+                }),
+                Err(e) => {
+                    let mut payload = e.to_json();
+                    payload["attempted"] = json!(true);
+                    payload["used"] = json!(false);
+                    payload
+                }
+            }
+        } else {
+            json!({"attempted": false, "used": false})
+        };
         ok_result(json!({
             "foreground_app": self.foreground_package(),
             "screen_size": format!("{}x{}", self.screen_size().0, self.screen_size().1),
@@ -848,7 +1078,8 @@ impl PhoneHarness {
             "element_count": nodes.len(),
             "compact_dom": dom,
             "observation_generation": generation_number,
-            "image_requested": params.include_raw_image || params.include_som_image
+            "image_requested": params.include_raw_image || params.include_som_image,
+            "ocr_fallback": ocr
         }))
     }
 
@@ -1346,6 +1577,23 @@ impl PhoneHarness {
                 "note": "raw framebuffer capture; SoM overlay not implemented in Rust build"
             })),
             Err(e) => error_result(&format!("write failed: {}", e)),
+        }
+    }
+
+    #[tool(
+        description = "OCR a screen with Tesseract and return word-level text boxes (offline fallback when accessibility text is empty)"
+    )]
+    async fn phone_ocr_screen(&self, Parameters(params): Parameters<OcrParams>) -> String {
+        let threshold = params.min_confidence.unwrap_or(20);
+        match self.ocr_capture_and_read(params.image_path, threshold) {
+            Ok((image_path, boxes)) => ok_result(json!({
+                "engine": "tesseract",
+                "image_path": image_path,
+                "min_confidence": threshold,
+                "text_boxes": ocr_boxes_to_json(&boxes),
+                "count": boxes.len()
+            })),
+            Err(e) => e.to_json().to_string(),
         }
     }
 
@@ -2280,5 +2528,75 @@ mod tests {
         let err: Value = serde_json::from_str(&error_result("boom")).unwrap();
         assert_eq!(err["status"], "error");
         assert_eq!(err["message"], "boom");
+    }
+
+    #[test]
+    fn tesseract_tsv_args_include_image_output_lang_psm_and_config() {
+        let args = tesseract_tsv_args("C:/tmp/screen.png", "C:/tmp/screen.ocrout", "eng");
+        assert_eq!(
+            args,
+            vec![
+                "C:/tmp/screen.png",
+                "C:/tmp/screen.ocrout",
+                "-l",
+                "eng",
+                "--psm",
+                "11",
+                "tsv"
+            ]
+        );
+    }
+
+    #[test]
+    fn ocr_gate_accepts_detected_binary() {
+        assert_eq!(
+            ocr_gate(Some("tesseract".to_string())).unwrap(),
+            "tesseract"
+        );
+    }
+
+    #[test]
+    fn ocr_gate_rejects_missing_binary_with_install_hint() {
+        let err = ocr_gate(None).unwrap_err();
+        let payload = err.to_json();
+        assert_eq!(payload["status"], "error");
+        assert_eq!(payload["error"], "unsupported");
+        assert_eq!(payload["capability"], "ocr");
+        assert_eq!(payload["engine"], "tesseract");
+        assert!(
+            payload["install_hint"]
+                .as_str()
+                .unwrap()
+                .contains("tesseract")
+        );
+    }
+
+    #[test]
+    fn probe_tesseract_fails_closed_on_missing_binary() {
+        assert!(!probe_tesseract("oc-no-such-tesseract-binary-9f3a2b"));
+    }
+
+    #[test]
+    fn parse_tesseract_tsv_keeps_only_confident_word_boxes() {
+        let tsv = concat!(
+            "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n",
+            "5\t1\t1\t1\t1\t1\t10\t20\t30\t40\t95\tHello\n",
+            "5\t1\t1\t1\t1\t2\t50\t20\t20\t40\t15\tweak\n",
+            "4\t1\t1\t1\t1\t0\t0\t0\t100\t100\t95\tblock\n",
+            "5\t1\t1\t1\t1\t3\t80\t20\t25\t40\t90\tWorld\n",
+            "5\t1\t1\t1\t1\t4\t110\t20\t25\t40\tbad\tbroken\n",
+            "5\t1\t1\t1\t1\t5\t140\t20\t0\t40\t90\t\n",
+        );
+        let boxes = parse_tesseract_tsv(tsv, 50);
+        assert_eq!(boxes.len(), 2);
+        assert_eq!(boxes[0].text, "Hello");
+        assert_eq!(
+            (boxes[0].left, boxes[0].top, boxes[0].width, boxes[0].height),
+            (10, 20, 30, 40)
+        );
+        assert_eq!(boxes[1].text, "World");
+        let as_json = ocr_boxes_to_json(&boxes);
+        assert_eq!(as_json[0]["bounds"], json!([10, 20, 40, 60]));
+        assert_eq!(as_json[0]["confidence"], 95);
     }
 }
