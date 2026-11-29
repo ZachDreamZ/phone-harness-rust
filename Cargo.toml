@@ -1,6 +1,6 @@
 [package]
 name = "phone_harness_rust"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "40-tool Rust MCP server for controlling Android devices over ADB"
 license = "MIT"

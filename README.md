@@ -6,7 +6,7 @@
 
 # PHONE HARNESS
 
-**A 40-tool Rust MCP server for real Android devices — built on `rmcp`, driven by ADB, zero Python runtime.**
+**A 49-tool Rust MCP server for real Android devices — built on `rmcp`, driven by ADB, zero Python runtime.**
 
 ![Rust](https://img.shields.io/badge/Rust-1.88%2B-ff7043?style=for-the-badge&logo=rust)
 ![MCP](https://img.shields.io/badge/MCP-rmcp_3.12-00e5ff?style=for-the-badge)
