@@ -150,6 +150,50 @@ fn parse_bool_flag(text: &str, key: &str) -> Option<bool> {
     None
 }
 
+const DUMP_XML_PATH: &str = "/data/local/tmp/oc_dump.xml";
+const DUMP_MAX_ATTEMPTS: u32 = 4;
+const DUMP_RETRY_DELAY_MS: u64 = 250;
+const DUMP_DETAIL_LIMIT: usize = 200;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DumpFailure {
+    Idle,
+    EmptyXml,
+    Other,
+}
+
+impl DumpFailure {
+    fn retryable(self) -> bool {
+        matches!(self, DumpFailure::Idle | DumpFailure::EmptyXml)
+    }
+}
+
+fn has_idle_state_error(text: &str) -> bool {
+    let lowered = text.to_ascii_lowercase();
+    lowered.contains("could not get idle state") || lowered.contains("couldn't get idle state")
+}
+
+fn is_usable_dump_xml(xml: &str) -> bool {
+    let trimmed = xml.trim();
+    !trimmed.is_empty() && trimmed.contains("<hierarchy")
+}
+
+fn classify_dump_attempt(dump: Result<&str, &str>, xml: &str) -> Option<DumpFailure> {
+    let output = match dump {
+        Ok(text) | Err(text) => text,
+    };
+    if has_idle_state_error(output) {
+        return Some(DumpFailure::Idle);
+    }
+    if dump.is_err() {
+        return Some(DumpFailure::Other);
+    }
+    if !is_usable_dump_xml(xml) {
+        return Some(DumpFailure::EmptyXml);
+    }
+    None
+}
+
 fn parse_wakefulness(text: &str) -> Option<bool> {
     const KEY: &str = "mWakefulness=";
     for line in text.lines() {
@@ -194,6 +238,35 @@ fn parse_screen_state(power: &str, window: &str) -> ScreenState {
         .unwrap_or(false)
         || focus_is_locked(window);
     ScreenState { awake, locked }
+}
+
+fn should_retry_dump(failure: DumpFailure, attempt: u32) -> bool {
+    failure.retryable() && attempt < DUMP_MAX_ATTEMPTS
+}
+
+fn dump_failure_reason(failure: DumpFailure) -> &'static str {
+    match failure {
+        DumpFailure::Idle => "UI did not reach idle state ('could not get idle state')",
+        DumpFailure::EmptyXml => "empty or stale hierarchy XML",
+        DumpFailure::Other => "adb shell command failed",
+    }
+}
+
+fn dump_error_message(failure: DumpFailure, attempts: u32, detail: &str) -> String {
+    let detail = detail.trim();
+    let mut message = format!(
+        "{} after {} attempt(s) at {}",
+        dump_failure_reason(failure),
+        attempts,
+        DUMP_XML_PATH
+    );
+    if !detail.is_empty() {
+        let short: String = detail.chars().take(DUMP_DETAIL_LIMIT).collect();
+        let truncated = short.chars().count() < detail.chars().count();
+        let suffix = if truncated { "…" } else { "" };
+        message.push_str(&format!(" (last output: {}{})", short, suffix));
+    }
+    message
 }
 
 impl PhoneHarness {
@@ -341,8 +414,36 @@ impl PhoneHarness {
     }
 
     fn dump_xml(&self) -> Result<String, String> {
-        let _ = self.shell("uiautomator dump /data/local/tmp/oc_dump.xml")?;
-        self.shell("cat /data/local/tmp/oc_dump.xml")
+        let mut last_failure = DumpFailure::Other;
+        let mut last_detail = String::new();
+        for attempt in 1..=DUMP_MAX_ATTEMPTS {
+            let dump = self.shell(&format!("uiautomator dump {}", DUMP_XML_PATH));
+            let xml = self
+                .shell(&format!("cat {}", DUMP_XML_PATH))
+                .unwrap_or_default();
+            last_detail = match &dump {
+                Ok(text) | Err(text) => text.trim().to_string(),
+            };
+            let dump_ref = match &dump {
+                Ok(text) => Ok(text.as_str()),
+                Err(text) => Err(text.as_str()),
+            };
+            match classify_dump_attempt(dump_ref, &xml) {
+                None => return Ok(xml),
+                Some(failure) => {
+                    last_failure = failure;
+                    if !should_retry_dump(failure, attempt) {
+                        return Err(dump_error_message(failure, attempt, &last_detail));
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(DUMP_RETRY_DELAY_MS));
+        }
+        Err(dump_error_message(
+            last_failure,
+            DUMP_MAX_ATTEMPTS,
+            &last_detail,
+        ))
     }
 
     fn parse_nodes(xml: &str) -> Vec<Element> {
@@ -2492,5 +2593,87 @@ mod tests {
             }
         );
         assert!(state.blocked_reason().is_none());
+    }
+
+    #[test]
+    fn classify_dump_attempt_flags_idle_state_case_insensitively() {
+        assert_eq!(
+            classify_dump_attempt(Ok("ERROR: Could Not Get Idle State."), "<hierarchy/>"),
+            Some(DumpFailure::Idle)
+        );
+        assert_eq!(
+            classify_dump_attempt(Err("error: couldn't get idle state"), ""),
+            Some(DumpFailure::Idle)
+        );
+        assert_eq!(
+            classify_dump_attempt(
+                Ok("UI hierchary dumped to: /data/local/tmp/oc_dump.xml"),
+                "<hierarchy/>"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn classify_dump_attempt_rejects_empty_or_stale_xml() {
+        assert_eq!(
+            classify_dump_attempt(Ok("UI hierchary dumped to: file"), ""),
+            Some(DumpFailure::EmptyXml)
+        );
+        assert_eq!(
+            classify_dump_attempt(Ok("UI hierchary dumped to: file"), "  \n\t "),
+            Some(DumpFailure::EmptyXml)
+        );
+        assert_eq!(
+            classify_dump_attempt(Ok("UI hierchary dumped to: file"), "stale garbage"),
+            Some(DumpFailure::EmptyXml)
+        );
+        assert_eq!(
+            classify_dump_attempt(
+                Ok("UI hierchary dumped to: file"),
+                "<hierarchy rotation=\"0\"><node text=\"OK\"/></hierarchy>"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn classify_dump_attempt_surfaces_non_idle_command_errors() {
+        assert_eq!(
+            classify_dump_attempt(Err("device offline"), ""),
+            Some(DumpFailure::Other)
+        );
+    }
+
+    #[test]
+    fn should_retry_dump_is_bounded_and_category_specific() {
+        assert!(should_retry_dump(DumpFailure::Idle, 1));
+        assert!(should_retry_dump(DumpFailure::Idle, DUMP_MAX_ATTEMPTS - 1));
+        assert!(!should_retry_dump(DumpFailure::Idle, DUMP_MAX_ATTEMPTS));
+        assert!(should_retry_dump(DumpFailure::EmptyXml, 1));
+        assert!(!should_retry_dump(DumpFailure::EmptyXml, DUMP_MAX_ATTEMPTS));
+        assert!(!should_retry_dump(DumpFailure::Other, 1));
+    }
+
+    #[test]
+    fn dump_error_message_names_reason_path_and_attempts() {
+        let msg = dump_error_message(DumpFailure::Idle, 4, "ERROR: could not get idle state.");
+        assert!(msg.contains("could not get idle state"));
+        assert!(msg.contains("4 attempt"));
+        assert!(msg.contains(DUMP_XML_PATH));
+        assert!(msg.contains("last output"));
+
+        let msg = dump_error_message(DumpFailure::EmptyXml, 3, "");
+        assert!(msg.contains("empty or stale hierarchy XML"));
+        assert!(msg.contains("3 attempt"));
+        assert!(!msg.contains("last output"));
+    }
+
+    #[test]
+    fn dump_error_message_truncates_long_output() {
+        let long = "x".repeat(DUMP_DETAIL_LIMIT + 100);
+        let msg = dump_error_message(DumpFailure::Other, 1, &long);
+        assert!(msg.contains('…'));
+        assert!(!msg.contains(&"x".repeat(DUMP_DETAIL_LIMIT + 1)));
     }
 }
