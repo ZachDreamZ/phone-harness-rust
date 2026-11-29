@@ -2,17 +2,17 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.ZachDreamZ/phone-harness-rust",
   "title": "Phone Harness",
-  "description": "49-tool Rust MCP server for controlling Android devices over ADB",
+  "description": "64-tool Rust MCP server for controlling Android devices over ADB",
   "repository": {
     "url": "https://github.com/ZachDreamZ/phone-harness-rust",
     "source": "github"
   },
-  "version": "0.2.0",
+  "version": "0.3.0",
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/ZachDreamZ/phone-harness-rust/releases/download/v0.2.0/phone-harness-rust.mcpb",
-      "fileSha256": "dadc2e35a51e7c05519f7db56f8a8b6903f01e563c713aecc0512392d490e87c",
+      "identifier": "https://github.com/ZachDreamZ/phone-harness-rust/releases/download/v0.3.0/phone-harness-rust.mcpb",
+      "fileSha256": "d4e072e08fee6272518b5cc476c6bb91ee86f2ba9cdeb9c84b0d40ee8ede9f1d",
       "transport": {
         "type": "stdio"
       }

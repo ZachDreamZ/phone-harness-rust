@@ -66,11 +66,11 @@ It is a native Rust rewrite of the original Python `universal-phone-harness`. Th
 
 ## Install
 
-Official MCP Registry: [`io.github.ZachDreamZ/phone-harness-rust`](https://registry.modelcontextprotocol.io/?search=phone-harness-rust) (latest version `0.2.0`, 49 tools — the registry entry tracks that release; the tool map above reflects the current tree).
+Official MCP Registry: [`io.github.ZachDreamZ/phone-harness-rust`](https://registry.modelcontextprotocol.io/?search=phone-harness-rust) (latest version `0.3.0`, 64 tools — the registry entry tracks that release).
 
 crates.io: `cargo install phone_harness_rust`.
 
-Prebuilt `.mcpb` bundle: download `phone-harness-rust.mcpb` from the [v0.2.0 release](https://github.com/ZachDreamZ/phone-harness-rust/releases/tag/v0.2.0) and install it in any MCP client that supports MCPB.
+Prebuilt `.mcpb` bundle: download `phone-harness-rust.mcpb` from the [v0.3.0 release](https://github.com/ZachDreamZ/phone-harness-rust/releases/tag/v0.3.0) and install it in any MCP client that supports MCPB.
 
 Prebuilt binary: copy `target/release/phone_harness_rust.exe` somewhere stable, then register it with your MCP client.
 
