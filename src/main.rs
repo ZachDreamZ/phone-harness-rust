@@ -110,6 +110,92 @@ fn bounds_center(bounds: (i32, i32, i32, i32)) -> (i32, i32) {
     ((bounds.0 + bounds.2) / 2, (bounds.1 + bounds.3) / 2)
 }
 
+/// Input gate decision derived from `dumpsys power` and `dumpsys window` text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScreenState {
+    awake: bool,
+    locked: bool,
+}
+
+impl ScreenState {
+    fn blocked_reason(self) -> Option<&'static str> {
+        if !self.awake {
+            Some("screen is asleep; call phone_wake first")
+        } else if self.locked {
+            Some("screen is locked; call phone_wake first")
+        } else {
+            None
+        }
+    }
+}
+
+fn parse_bool_flag(text: &str, key: &str) -> Option<bool> {
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix(key) else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let rest = rest
+            .strip_prefix('=')
+            .or_else(|| rest.strip_prefix(':'))
+            .unwrap_or(rest)
+            .trim_start();
+        if rest.starts_with("true") {
+            return Some(true);
+        }
+        if rest.starts_with("false") {
+            return Some(false);
+        }
+    }
+    None
+}
+
+fn parse_wakefulness(text: &str) -> Option<bool> {
+    const KEY: &str = "mWakefulness=";
+    for line in text.lines() {
+        let Some(rest) = line.find(KEY).map(|idx| &line[idx + KEY.len()..]) else {
+            continue;
+        };
+        match rest.split_whitespace().next().unwrap_or("") {
+            "Awake" => return Some(true),
+            "Asleep" | "Dozing" => return Some(false),
+            _ => continue,
+        }
+    }
+    None
+}
+
+fn focus_is_locked(window: &str) -> bool {
+    for line in window.lines() {
+        if !(line.contains("mCurrentFocus")
+            || line.contains("mFocusedWindow")
+            || line.contains("mFocusedApp"))
+        {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("keyguard")
+            || lower.contains("lockscreen")
+            || lower.contains("notification_shade")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_screen_state(power: &str, window: &str) -> ScreenState {
+    // Power is authoritative for sleep; window is the fallback and keyguard source.
+    let awake = parse_wakefulness(power)
+        .or_else(|| parse_bool_flag(window, "mAwake"))
+        .unwrap_or(true);
+    let locked = parse_bool_flag(window, "mKeyguardShowing")
+        .or_else(|| parse_bool_flag(window, "keyguardShowing"))
+        .unwrap_or(false)
+        || focus_is_locked(window);
+    ScreenState { awake, locked }
+}
+
 impl PhoneHarness {
     fn new() -> Self {
         let serial = Self::detect_serial();
@@ -362,6 +448,19 @@ impl PhoneHarness {
                     .unwrap_or_default()
             }
             Err(_) => String::new(),
+        }
+    }
+
+    fn screen_state(&self) -> ScreenState {
+        let power = self.shell("dumpsys power").unwrap_or_default();
+        let window = self.shell("dumpsys window").unwrap_or_default();
+        parse_screen_state(&power, &window)
+    }
+
+    fn gate_input(&self, action: &str) -> Result<(), String> {
+        match self.screen_state().blocked_reason() {
+            Some(reason) => Err(format!("{} blocked: {}", action, reason)),
+            None => Ok(()),
         }
     }
 
@@ -854,6 +953,9 @@ impl PhoneHarness {
 
     #[tool(description = "Tap an element by index, text, or coordinates")]
     async fn phone_tap(&self, Parameters(params): Parameters<TapParams>) -> String {
+        if let Err(e) = self.gate_input("tap") {
+            return error_result(&e);
+        }
         let target = self.resolve_target(
             params.index,
             params.text,
@@ -877,6 +979,9 @@ impl PhoneHarness {
 
     #[tool(description = "Type text into a focused or indexed field")]
     async fn phone_type(&self, Parameters(params): Parameters<TypeParams>) -> String {
+        if let Err(e) = self.gate_input("type") {
+            return error_result(&e);
+        }
         if let Some(idx) = params.index
             && let Err(e) =
                 self.resolve_target(Some(idx), None, None, None, params.observation_generation)
@@ -913,6 +1018,9 @@ impl PhoneHarness {
 
     #[tool(description = "Swipe directionally or by coordinates")]
     async fn phone_swipe(&self, Parameters(params): Parameters<SwipeParams>) -> String {
+        if let Err(e) = self.gate_input("swipe") {
+            return error_result(&e);
+        }
         let (width, height) = self.screen_size();
         let distance = match params.distance.as_deref() {
             Some("short") => 300,
@@ -951,6 +1059,9 @@ impl PhoneHarness {
 
     #[tool(description = "Press a system key such as HOME or BACK")]
     async fn phone_press_key(&self, Parameters(params): Parameters<KeyParams>) -> String {
+        if let Err(e) = self.gate_input("press") {
+            return error_result(&e);
+        }
         let code = match key_code(&params.key) {
             Some(code) => code,
             None => return error_result(&format!("unsupported key: {}", params.key)),
@@ -962,6 +1073,24 @@ impl PhoneHarness {
             }
             Err(e) => error_result(&e),
         }
+    }
+
+    #[tool(
+        description = "Wake the screen with keyevent 224 and report whether the device is still locked"
+    )]
+    async fn phone_wake(&self) -> String {
+        if let Err(e) = self.shell("input keyevent 224") {
+            return error_result(&format!("wake keyevent failed: {}", e));
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let state = self.screen_state();
+        ok_result(json!({
+            "action": "wake",
+            "keyevent": 224,
+            "awake": state.awake,
+            "locked": state.locked,
+            "still_locked": state.locked,
+        }))
     }
 
     #[tool(description = "Launch an Android app by package identifier")]
@@ -1789,6 +1918,9 @@ impl PhoneHarness {
 
     #[tool(description = "Drag from one point to another")]
     async fn phone_drag(&self, Parameters(params): Parameters<DragParams>) -> String {
+        if let Err(e) = self.gate_input("drag") {
+            return error_result(&e);
+        }
         let start = Instant::now();
         let result = self.shell(&format!(
             "input swipe {} {} {} {} {}",
@@ -2280,5 +2412,85 @@ mod tests {
         let err: Value = serde_json::from_str(&error_result("boom")).unwrap();
         assert_eq!(err["status"], "error");
         assert_eq!(err["message"], "boom");
+    }
+
+    #[test]
+    fn parse_wakefulness_reads_power_state() {
+        assert_eq!(
+            parse_wakefulness("mWakefulness=Awake\nmHoldingDisplaySuspendBlocker=true"),
+            Some(true)
+        );
+        assert_eq!(parse_wakefulness("  mWakefulness=Asleep"), Some(false));
+        assert_eq!(parse_wakefulness("mWakefulness=Dozing"), Some(false));
+        assert_eq!(parse_wakefulness("no power state here"), None);
+    }
+
+    #[test]
+    fn parse_bool_flag_matches_exact_key_and_value() {
+        assert_eq!(
+            parse_bool_flag("mAwake=true\nmScreenOnFully=true", "mAwake"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_bool_flag("mKeyguardShowing=false", "mKeyguardShowing"),
+            Some(false)
+        );
+        assert_eq!(parse_bool_flag("unrelated", "mKeyguardShowing"), None);
+    }
+
+    #[test]
+    fn parse_screen_state_blocks_sleep_and_keyguard() {
+        let ready = parse_screen_state(
+            "mWakefulness=Awake",
+            "mAwake=true\nmKeyguardShowing=false\nmCurrentFocus=Window{app}",
+        );
+        assert_eq!(
+            ready,
+            ScreenState {
+                awake: true,
+                locked: false
+            }
+        );
+        assert!(ready.blocked_reason().is_none());
+
+        let asleep = parse_screen_state("mWakefulness=Asleep", "mAwake=false");
+        assert_eq!(
+            asleep,
+            ScreenState {
+                awake: false,
+                locked: false
+            }
+        );
+        assert!(asleep.blocked_reason().unwrap().contains("asleep"));
+
+        let locked = parse_screen_state("mWakefulness=Awake", "mKeyguardShowing=true");
+        assert_eq!(
+            locked,
+            ScreenState {
+                awake: true,
+                locked: true
+            }
+        );
+        assert!(locked.blocked_reason().unwrap().contains("locked"));
+
+        let keyguard_window = parse_screen_state(
+            "mWakefulness=Awake",
+            "mCurrentFocus=Window{com.android.keyguard}",
+        );
+        assert!(keyguard_window.locked);
+        assert!(keyguard_window.blocked_reason().unwrap().contains("locked"));
+    }
+
+    #[test]
+    fn parse_screen_state_fails_open_without_signal() {
+        let state = parse_screen_state("", "");
+        assert_eq!(
+            state,
+            ScreenState {
+                awake: true,
+                locked: false
+            }
+        );
+        assert!(state.blocked_reason().is_none());
     }
 }
