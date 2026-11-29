@@ -798,6 +798,177 @@ fn ok_result(value: Value) -> String {
     json!({"status": "success", "result": value}).to_string()
 }
 
+// ---- Cloud device lifecycle surface -------------------------------------
+// The hosted API transport is intentionally isolated in `cloud_call` so a real
+// backend can be wired later without touching the tool definitions or response
+// mapping. Until then every configured call returns `unavailable`, never a
+// fabricated success.
+
+const CLOUD_URL_ENV: &str = "PHONE_HARNESS_CLOUD_URL";
+const CLOUD_KEY_ENV: &str = "PHONE_HARNESS_CLOUD_KEY";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CloudConfig {
+    url: String,
+    key: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CloudConfigError {
+    Missing(Vec<&'static str>),
+    Invalid(String),
+}
+
+/// Parse cloud settings from raw values. Pure so config handling can be tested
+/// without touching process-wide environment variables.
+fn parse_cloud_config(
+    url: Option<&str>,
+    key: Option<&str>,
+) -> Result<CloudConfig, CloudConfigError> {
+    let mut missing = Vec::new();
+    let url = match url.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(value) => value,
+        None => {
+            missing.push(CLOUD_URL_ENV);
+            ""
+        }
+    };
+    let key = match key.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(value) => value,
+        None => {
+            missing.push(CLOUD_KEY_ENV);
+            ""
+        }
+    };
+    if !missing.is_empty() {
+        return Err(CloudConfigError::Missing(missing));
+    }
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err(CloudConfigError::Invalid(format!(
+            "{} must start with http:// or https://",
+            CLOUD_URL_ENV
+        )));
+    }
+    Ok(CloudConfig {
+        url: url.to_string(),
+        key: key.to_string(),
+    })
+}
+
+fn cloud_config_from_env() -> Result<CloudConfig, CloudConfigError> {
+    let url = std::env::var(CLOUD_URL_ENV).ok();
+    let key = std::env::var(CLOUD_KEY_ENV).ok();
+    parse_cloud_config(url.as_deref(), key.as_deref())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloudAction {
+    Status,
+    Start,
+    Stop,
+}
+
+impl CloudAction {
+    fn name(self) -> &'static str {
+        match self {
+            CloudAction::Status => "status",
+            CloudAction::Start => "start",
+            CloudAction::Stop => "stop",
+        }
+    }
+
+    fn verb(self) -> &'static str {
+        match self {
+            CloudAction::Status => "query",
+            CloudAction::Start => "start",
+            CloudAction::Stop => "stop",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CloudResponse {
+    status: &'static str,
+    configured: bool,
+    action: &'static str,
+    message: String,
+    missing: Vec<String>,
+}
+
+impl CloudResponse {
+    fn to_value(&self) -> Value {
+        json!({
+            "status": self.status,
+            "configured": self.configured,
+            "action": self.action,
+            "message": self.message,
+            "missing": self.missing,
+        })
+    }
+
+    fn to_json(&self) -> String {
+        self.to_value().to_string()
+    }
+
+    fn not_configured(action: CloudAction, missing: &[&'static str]) -> Self {
+        let names: Vec<String> = missing.iter().map(|name| (*name).to_string()).collect();
+        Self {
+            status: "not_configured",
+            configured: false,
+            action: action.name(),
+            message: format!(
+                "cloud lifecycle not configured; set {}",
+                names.join(" and ")
+            ),
+            missing: names,
+        }
+    }
+
+    fn invalid_config(action: CloudAction, reason: &str) -> Self {
+        Self {
+            status: "invalid_config",
+            configured: false,
+            action: action.name(),
+            message: format!("cloud lifecycle config invalid: {}", reason),
+            missing: Vec::new(),
+        }
+    }
+
+    fn backend_not_wired(action: CloudAction) -> Self {
+        Self {
+            status: "unavailable",
+            configured: true,
+            action: action.name(),
+            message: format!(
+                "cloud backend transport is not wired; cannot {} a cloud device",
+                action.verb()
+            ),
+            missing: Vec::new(),
+        }
+    }
+}
+
+/// Single seam for the future hosted API. A real implementation would issue an
+/// authenticated HTTP request using `config.url` + `config.key` and map the
+/// remote reply into a `CloudResponse`. Until then it returns `unavailable` so
+/// no tool can report success without a backend.
+fn cloud_call(action: CloudAction, _config: &CloudConfig) -> CloudResponse {
+    CloudResponse::backend_not_wired(action)
+}
+
+fn handle_cloud_action(action: CloudAction) -> String {
+    match cloud_config_from_env() {
+        Ok(config) => cloud_call(action, &config).to_json(),
+        Err(CloudConfigError::Missing(names)) => {
+            CloudResponse::not_configured(action, &names).to_json()
+        }
+        Err(CloudConfigError::Invalid(reason)) => {
+            CloudResponse::invalid_config(action, &reason).to_json()
+        }
+    }
+}
+
 #[tool_router(server_handler)]
 impl PhoneHarness {
     #[tool(description = "Return connection status, hardware metadata, and diagnostics")]
@@ -2144,6 +2315,23 @@ impl PhoneHarness {
         }
         result
     }
+
+    #[tool(
+        description = "Report cloud device lifecycle status (requires PHONE_HARNESS_CLOUD_URL and PHONE_HARNESS_CLOUD_KEY)"
+    )]
+    async fn phone_cloud_status(&self) -> String {
+        handle_cloud_action(CloudAction::Status)
+    }
+
+    #[tool(description = "Start a cloud device (requires cloud config and a wired backend)")]
+    async fn phone_cloud_start(&self) -> String {
+        handle_cloud_action(CloudAction::Start)
+    }
+
+    #[tool(description = "Stop a cloud device (requires cloud config and a wired backend)")]
+    async fn phone_cloud_stop(&self) -> String {
+        handle_cloud_action(CloudAction::Stop)
+    }
 }
 
 #[tokio::main]
@@ -2280,5 +2468,74 @@ mod tests {
         let err: Value = serde_json::from_str(&error_result("boom")).unwrap();
         assert_eq!(err["status"], "error");
         assert_eq!(err["message"], "boom");
+    }
+
+    #[test]
+    fn cloud_config_requires_both_values() {
+        assert_eq!(
+            parse_cloud_config(None, None),
+            Err(CloudConfigError::Missing(vec![
+                CLOUD_URL_ENV,
+                CLOUD_KEY_ENV
+            ]))
+        );
+        assert_eq!(
+            parse_cloud_config(Some("https://api.example.test"), None),
+            Err(CloudConfigError::Missing(vec![CLOUD_KEY_ENV]))
+        );
+        assert_eq!(
+            parse_cloud_config(Some("  "), Some("key")),
+            Err(CloudConfigError::Missing(vec![CLOUD_URL_ENV]))
+        );
+    }
+
+    #[test]
+    fn cloud_config_trims_and_validates_scheme() {
+        let config =
+            parse_cloud_config(Some("  https://api.example.test  "), Some("  secret-key  "))
+                .unwrap();
+        assert_eq!(config.url, "https://api.example.test");
+        assert_eq!(config.key, "secret-key");
+
+        assert!(matches!(
+            parse_cloud_config(Some("ftp://api.example.test"), Some("key")),
+            Err(CloudConfigError::Invalid(_))
+        ));
+        let upper = parse_cloud_config(Some("HTTP://api.example.test"), Some("key")).unwrap();
+        assert_eq!(upper.url, "HTTP://api.example.test");
+    }
+
+    #[test]
+    fn cloud_response_maps_not_configured() {
+        let response = CloudResponse::not_configured(CloudAction::Status, &[CLOUD_URL_ENV]);
+        let value = response.to_value();
+        assert_eq!(value["status"], "not_configured");
+        assert_eq!(value["configured"], false);
+        assert_eq!(value["action"], "status");
+        assert_eq!(value["missing"][0], CLOUD_URL_ENV);
+        assert!(response.to_json().contains("not_configured"));
+    }
+
+    #[test]
+    fn cloud_response_maps_invalid_config() {
+        let response = CloudResponse::invalid_config(CloudAction::Start, "bad url");
+        let value = response.to_value();
+        assert_eq!(value["status"], "invalid_config");
+        assert_eq!(value["configured"], false);
+        assert!(value["message"].as_str().unwrap().contains("bad url"));
+    }
+
+    #[test]
+    fn cloud_call_never_fabricates_success() {
+        let config = parse_cloud_config(Some("https://api.example.test"), Some("key")).unwrap();
+        for action in [CloudAction::Status, CloudAction::Start, CloudAction::Stop] {
+            let response = cloud_call(action, &config);
+            assert_eq!(response.status, "unavailable");
+            assert!(response.configured);
+            let value: Value =
+                serde_json::from_str(&response.to_json()).expect("valid cloud response JSON");
+            assert_eq!(value["status"], "unavailable");
+            assert_ne!(value["status"], "success");
+        }
     }
 }
