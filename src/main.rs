@@ -487,6 +487,29 @@ fn default_settings_section() -> String {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct ShellParams {
+    command: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SettingParams {
+    namespace: String,
+    key: String,
+    #[serde(default)]
+    value: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ActivityParams {
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    uri: Option<String>,
+    #[serde(default)]
+    component: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct TextOnlyParams {
     text: String,
 }
@@ -984,6 +1007,66 @@ impl PhoneHarness {
     async fn phone_set_clipboard(&self, Parameters(params): Parameters<TextOnlyParams>) -> String {
         match self.shell(&format!("cmd clipboard set {}", shell_quote(&params.text))) {
             Ok(_) => ok_result(json!({"clipboard_set": true})),
+            Err(e) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Run a raw ADB shell command on the connected device")]
+    async fn phone_shell(&self, Parameters(params): Parameters<ShellParams>) -> String {
+        let start = Instant::now();
+        let result = self.shell(&params.command);
+        self.record_action("shell", start.elapsed().as_millis() as u64);
+        match result {
+            Ok(out) => ok_result(json!({"command": params.command, "output": out})),
+            Err(e) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Get or set an Android system setting (settings get/put)")]
+    async fn phone_setting(&self, Parameters(params): Parameters<SettingParams>) -> String {
+        let was_set = params.value.is_some();
+        let command = match params.value {
+            Some(value) => format!(
+                "settings put {} {} {}",
+                shell_quote(&params.namespace),
+                shell_quote(&params.key),
+                shell_quote(&value)
+            ),
+            None => format!(
+                "settings get {} {}",
+                shell_quote(&params.namespace),
+                shell_quote(&params.key)
+            ),
+        };
+        match self.shell(&command) {
+            Ok(out) => ok_result(json!({"namespace": params.namespace, "key": params.key, "value": out, "set": was_set})),
+            Err(e) => error_result(&e),
+        }
+    }
+
+    #[tool(description = "Launch an Android activity by action, URI, or component")]
+    async fn phone_launch_activity(&self, Parameters(params): Parameters<ActivityParams>) -> String {
+        if params.action.is_empty() && params.component.is_none() {
+            return error_result("action or component is required");
+        }
+        let mut command = String::from("am start");
+        if !params.action.is_empty() {
+            command.push_str(" -a ");
+            command.push_str(&shell_quote(&params.action));
+        }
+        if let Some(uri) = &params.uri {
+            command.push_str(" -d ");
+            command.push_str(&shell_quote(uri));
+        }
+        if let Some(component) = &params.component {
+            command.push_str(" -n ");
+            command.push_str(&shell_quote(component));
+        }
+        let start = Instant::now();
+        let result = self.shell(&command);
+        self.record_action("launch_activity", start.elapsed().as_millis() as u64);
+        match result {
+            Ok(out) => ok_result(json!({"action": "launch_activity", "foreground_app": self.foreground_package(), "output": out})),
             Err(e) => error_result(&e),
         }
     }
