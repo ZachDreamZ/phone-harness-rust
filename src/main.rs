@@ -1039,13 +1039,18 @@ impl PhoneHarness {
             ),
         };
         match self.shell(&command) {
-            Ok(out) => ok_result(json!({"namespace": params.namespace, "key": params.key, "value": out, "set": was_set})),
+            Ok(out) => ok_result(
+                json!({"namespace": params.namespace, "key": params.key, "value": out, "set": was_set}),
+            ),
             Err(e) => error_result(&e),
         }
     }
 
     #[tool(description = "Launch an Android activity by action, URI, or component")]
-    async fn phone_launch_activity(&self, Parameters(params): Parameters<ActivityParams>) -> String {
+    async fn phone_launch_activity(
+        &self,
+        Parameters(params): Parameters<ActivityParams>,
+    ) -> String {
         if params.action.is_empty() && params.component.is_none() {
             return error_result("action or component is required");
         }
@@ -1066,7 +1071,9 @@ impl PhoneHarness {
         let result = self.shell(&command);
         self.record_action("launch_activity", start.elapsed().as_millis() as u64);
         match result {
-            Ok(out) => ok_result(json!({"action": "launch_activity", "foreground_app": self.foreground_package(), "output": out})),
+            Ok(out) => ok_result(
+                json!({"action": "launch_activity", "foreground_app": self.foreground_package(), "output": out}),
+            ),
             Err(e) => error_result(&e),
         }
     }
