@@ -15,7 +15,19 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const ADB: &str = r"D:\platform-tools\adb.exe";
+fn adb_bin() -> String {
+    if let Ok(value) = std::env::var("PHONE_HARNESS_ADB") {
+        let value = value.trim();
+        if !value.is_empty() {
+            return value.to_string();
+        }
+    }
+    let bundled = r"D:\platform-tools\adb.exe";
+    if std::path::Path::new(bundled).exists() {
+        return bundled.to_string();
+    }
+    "adb".to_string()
+}
 
 #[derive(Clone, Debug)]
 struct Element {
@@ -120,7 +132,7 @@ impl PhoneHarness {
     }
 
     fn adb_bytes(&self, args: &[&str]) -> Result<Vec<u8>, String> {
-        let mut cmd = Command::new(ADB);
+        let mut cmd = Command::new(adb_bin());
         if !self.inner.serial.is_empty() {
             cmd.arg("-s").arg(&self.inner.serial);
         }
@@ -135,7 +147,7 @@ impl PhoneHarness {
     }
 
     fn adb_file(&self, args: &[&str]) -> Result<String, String> {
-        let mut cmd = Command::new(ADB);
+        let mut cmd = Command::new(adb_bin());
         if !self.inner.serial.is_empty() {
             cmd.arg("-s").arg(&self.inner.serial);
         }
@@ -169,28 +181,57 @@ impl PhoneHarness {
     }
 
     fn detect_serial() -> String {
-        let output = Command::new(ADB).arg("devices").arg("-l").output();
-        if let Ok(out) = output {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                let line = line.trim();
-                if line.is_empty()
-                    || line.starts_with("List of devices")
-                    || line.starts_with("* daemon")
-                {
+        let output = Command::new(adb_bin()).arg("devices").arg("-l").output();
+        let Ok(out) = output else {
+            return String::new();
+        };
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+
+        // An explicit pin always wins, so a second device cannot steal the session.
+        for key in ["PHONE_HARNESS_SERIAL", "ANDROID_SERIAL"] {
+            if let Ok(want) = std::env::var(key) {
+                let want = want.trim();
+                if want.is_empty() {
                     continue;
                 }
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 2 && parts[1] == "device" {
-                    return parts[0].to_string();
+                for line in text.lines().skip(1) {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    if parts.len() >= 2 && parts[0] == want && parts[1] == "device" {
+                        return want.to_string();
+                    }
                 }
             }
+        }
+
+        let mut ready: Vec<(&str, bool)> = Vec::new();
+        for line in text.lines().skip(1) {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 2 && parts[1] == "device" {
+                // USB serials have no colon; network adb ids are host:port.
+                ready.push((parts[0], !parts[0].contains(':') || line.contains("usb:")));
+            }
+        }
+        if ready.len() == 1 {
+            return ready[0].0.to_string();
+        }
+        if ready.len() > 1 {
+            // Prefer the single USB phone when a Wi-Fi device is also attached.
+            let usb: Vec<&str> = ready
+                .iter()
+                .filter(|(_, is_usb)| *is_usb)
+                .map(|(serial, _)| *serial)
+                .collect();
+            if usb.len() == 1 {
+                return usb[0].to_string();
+            }
+            // Deterministic fallback; pin explicitly with PHONE_HARNESS_SERIAL.
+            return ready[0].0.to_string();
         }
         String::new()
     }
 
     fn adb(&self, args: &[&str]) -> Result<String, String> {
-        let mut cmd = Command::new(ADB);
+        let mut cmd = Command::new(adb_bin());
         if !self.inner.serial.is_empty() {
             cmd.arg("-s").arg(&self.inner.serial);
         }
@@ -214,8 +255,8 @@ impl PhoneHarness {
     }
 
     fn dump_xml(&self) -> Result<String, String> {
-        let _ = self.shell("uiautomator dump /sdcard/oc_dump.xml")?;
-        self.shell("cat /sdcard/oc_dump.xml")
+        let _ = self.shell("uiautomator dump /data/local/tmp/oc_dump.xml")?;
+        self.shell("cat /data/local/tmp/oc_dump.xml")
     }
 
     fn parse_nodes(xml: &str) -> Vec<Element> {
@@ -1147,30 +1188,76 @@ impl PhoneHarness {
 
     #[tool(description = "Read recent SMS messages from the inbox")]
     async fn phone_get_sms(&self, Parameters(params): Parameters<SmsParams>) -> String {
-        let mut command = format!(
-            "content query --uri content://sms/inbox --projection address:body:date | tail -{}",
-            params.limit.max(1)
-        );
-        if let Some(filter) = &params.filter {
-            command.push_str(" | grep -i ");
-            command.push_str(&shell_quote(filter));
+        // Fetch raw rows and filter/sort here. Device-side tail/grep is wrong on
+        // providers that return newest rows first and grep exits non-zero on no match.
+        let raw = match self
+            .shell("content query --uri content://sms/inbox --projection address:body:date")
+        {
+            Ok(out) => out,
+            Err(e) => return error_result(&e),
+        };
+        let re = Regex::new(r"address=(.*?), body=(.*), date=(\d+)").unwrap();
+        let code_re = Regex::new(r"\b\d{6}\b").unwrap();
+        let needle = params.filter.as_ref().map(|f| f.to_lowercase());
+        let mut rows: Vec<(String, String, u64)> = Vec::new();
+        for cap in re.captures_iter(&raw) {
+            let address = cap.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
+            let body = cap.get(2).map(|m| m.as_str()).unwrap_or("").to_string();
+            let date = cap
+                .get(3)
+                .and_then(|m| m.as_str().parse::<u64>().ok())
+                .unwrap_or(0);
+            rows.push((address, body, date));
         }
-        match self.shell(&command) {
-            Ok(out) => ok_result(json!({"limit": params.limit, "messages": out})),
-            Err(e) => error_result(&e),
+        rows.sort_by_key(|row| std::cmp::Reverse(row.2));
+        if let Some(needle) = needle {
+            rows.retain(|(address, body, _)| {
+                address.to_lowercase().contains(&needle) || body.to_lowercase().contains(&needle)
+            });
         }
+        let messages: Vec<Value> = rows
+            .into_iter()
+            .take(params.limit.max(1))
+            .map(|(address, body, date)| {
+                let code = code_re
+                    .captures(&body)
+                    .and_then(|c| c.get(0))
+                    .map(|m| m.as_str().to_string());
+                json!({"from": address, "body": body, "date": date, "code": code})
+            })
+            .collect();
+        ok_result(json!({"limit": params.limit, "count": messages.len(), "messages": messages}))
     }
 
     #[tool(description = "Read recent call log entries")]
     async fn phone_get_call_log(&self, Parameters(params): Parameters<CallLogParams>) -> String {
-        let command = format!(
-            "content query --uri content://call_log/calls --projection number:duration:type:date | tail -{}",
-            params.limit.max(1)
-        );
-        match self.shell(&command) {
-            Ok(out) => ok_result(json!({"limit": params.limit, "calls": out})),
-            Err(e) => error_result(&e),
+        let raw = match self.shell(
+            "content query --uri content://call_log/calls --projection number:duration:type:date",
+        ) {
+            Ok(out) => out,
+            Err(e) => return error_result(&e),
+        };
+        let re = Regex::new(r"number=(.*?), duration=(.*?), type=(.*?), date=(\d+)").unwrap();
+        let mut rows: Vec<(String, String, String, u64)> = Vec::new();
+        for cap in re.captures_iter(&raw) {
+            let number = cap.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
+            let duration = cap.get(2).map(|m| m.as_str()).unwrap_or("").to_string();
+            let kind = cap.get(3).map(|m| m.as_str()).unwrap_or("").to_string();
+            let date = cap
+                .get(4)
+                .and_then(|m| m.as_str().parse::<u64>().ok())
+                .unwrap_or(0);
+            rows.push((number, duration, kind, date));
         }
+        rows.sort_by_key(|row| std::cmp::Reverse(row.3));
+        let calls: Vec<Value> = rows
+            .into_iter()
+            .take(params.limit.max(1))
+            .map(|(number, duration, kind, date)| {
+                json!({"number": number, "duration": duration, "type": kind, "date": date})
+            })
+            .collect();
+        ok_result(json!({"limit": params.limit, "count": calls.len(), "calls": calls}))
     }
 
     #[tool(description = "Pull a file from the device to a local path")]
@@ -1603,7 +1690,7 @@ impl PhoneHarness {
 
     #[tool(description = "List connected ADB devices with their state")]
     async fn phone_list_devices(&self) -> String {
-        let text = Command::new(ADB)
+        let text = Command::new(adb_bin())
             .arg("devices")
             .arg("-l")
             .output()
@@ -1616,11 +1703,17 @@ impl PhoneHarness {
                 devices.push(json!({
                     "serial": parts[0],
                     "state": parts[1],
-                    "model": parts.iter().find(|p| p.starts_with("model:")).map(|p| &p[6..]).unwrap_or("")
+                    "model": parts.iter().find(|p| p.starts_with("model:")).map(|p| &p[6..]).unwrap_or(""),
+                    "transport": if parts[0].contains(':') && !line.contains("usb:") { "wifi" } else { "usb" },
+                    "selected": self.inner.serial == parts[0]
                 }));
             }
         }
-        ok_result(json!({"devices": devices, "count": devices.len()}))
+        ok_result(json!({
+            "selected": self.inner.serial,
+            "devices": devices,
+            "count": devices.len()
+        }))
     }
 
     #[tool(description = "List installed third-party app packages")]
@@ -1652,7 +1745,7 @@ impl PhoneHarness {
 
     #[tool(description = "Install an APK from a local filesystem path")]
     async fn phone_install_app(&self, Parameters(params): Parameters<InstallParams>) -> String {
-        let mut cmd = Command::new(ADB);
+        let mut cmd = Command::new(adb_bin());
         if !self.inner.serial.is_empty() {
             cmd.arg("-s").arg(&self.inner.serial);
         }
