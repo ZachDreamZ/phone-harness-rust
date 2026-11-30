@@ -9,8 +9,9 @@ use rmcp::{ServiceExt, tool, tool_router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -1976,9 +1977,16 @@ fn watch_python() -> String {
     "python".to_string()
 }
 
-fn watch_args(script: &str, detail: &str, question: &str, out_dir: &str) -> Vec<String> {
+fn watch_args(
+    script: &str,
+    source: &str,
+    detail: &str,
+    question: &str,
+    out_dir: &str,
+) -> Vec<String> {
     vec![
         script.to_string(),
+        source.to_string(),
         "--engine".to_string(),
         "local".to_string(),
         "--detail".to_string(),
@@ -1997,23 +2005,33 @@ fn watch_out_dir() -> String {
         .to_string()
 }
 
-fn run_bounded_command(
-    mut cmd: Command,
-    timeout: Duration,
-) -> Result<std::process::Output, String> {
+fn run_bounded_command(mut cmd: Command, timeout: Duration) -> Result<Output, String> {
     let mut child = cmd
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("watch script spawn failed: {}", e))?;
+    // Drain both pipes while the child runs. A full pipe would block a
+    // chatty child forever and make a healthy run look like a timeout.
+    let out_reader = child.stdout.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = pipe.read_to_end(&mut buffer);
+            buffer
+        })
+    });
+    let err_reader = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = pipe.read_to_end(&mut buffer);
+            buffer
+        })
+    });
     let started = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                return child
-                    .wait_with_output()
-                    .map_err(|e| format!("watch script output failed: {}", e));
-            }
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if started.elapsed() >= timeout {
                     let _ = child.kill();
@@ -2027,7 +2045,18 @@ fn run_bounded_command(
             }
             Err(e) => return Err(format!("watch script wait failed: {}", e)),
         }
-    }
+    };
+    let stdout = out_reader
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let stderr = err_reader
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 fn find_watch_report(out_dir: &str) -> Option<PathBuf> {
@@ -2093,6 +2122,15 @@ fn parse_watch_frame_line(line: &str) -> Option<WatchFrame> {
         (cells[0], cells[1])
     } else if let Some((left, right)) = body.rsplit_once('@') {
         (left.trim(), right.trim())
+    } else if let Some((left, right)) = body.split_once(" (t=") {
+        let path = left.trim().trim_matches('`');
+        let stamp = right
+            .split(',')
+            .next()
+            .unwrap_or(right)
+            .trim_end_matches(')')
+            .trim();
+        (path, stamp)
     } else {
         return None;
     };
@@ -2152,11 +2190,9 @@ fn watch_heading(line: &str) -> Option<String> {
 
 fn parse_watch_report(report: &str) -> WatchReport {
     let mut answer_lines: Vec<String> = Vec::new();
-    let mut transcript_lines: Vec<String> = Vec::new();
     let mut frames = Vec::new();
     let mut cues = Vec::new();
     let mut in_answer = false;
-    let mut in_transcript = false;
 
     for raw in report.lines() {
         let line = raw.trim();
@@ -2171,7 +2207,6 @@ fn parse_watch_report(report: &str) -> WatchReport {
             .or_else(|| line.strip_prefix("answer:"))
         {
             in_answer = true;
-            in_transcript = false;
             let rest = rest.trim();
             if !rest.is_empty() {
                 answer_lines.push(rest.to_string());
@@ -2180,14 +2215,10 @@ fn parse_watch_report(report: &str) -> WatchReport {
         }
         if let Some(heading) = watch_heading(line) {
             in_answer = heading.contains("answer");
-            in_transcript = heading.contains("transcript");
             continue;
         }
         if in_answer {
             answer_lines.push(line.to_string());
-        }
-        if in_transcript {
-            transcript_lines.push(line.to_string());
         }
         if let Some(frame) = parse_watch_frame_line(line) {
             frames.push(frame);
@@ -2202,8 +2233,9 @@ fn parse_watch_report(report: &str) -> WatchReport {
     WatchReport {
         answer: answer_lines.join("\n"),
         frames,
-        transcript_present: !cues.is_empty()
-            || transcript_lines.iter().any(|line| !line.is_empty()),
+        // Only real cue lines count. A section heading or the "fallback
+        // disabled" placeholder is not a transcript.
+        transcript_present: !cues.is_empty(),
         transcript_cues: cues,
     }
 }
@@ -4499,7 +4531,13 @@ impl PhoneHarness {
             return error_result(&format!("cannot create watch out-dir: {}", e));
         }
         let mut cmd = Command::new(watch_python());
-        cmd.args(watch_args(&watch_script(), &detail, &question, &out_dir));
+        cmd.args(watch_args(
+            &watch_script(),
+            video_path,
+            &detail,
+            &question,
+            &out_dir,
+        ));
         let output = match run_bounded_command(cmd, Duration::from_secs(timeout as u64)) {
             Ok(value) => value,
             Err(e) => {
@@ -5479,6 +5517,7 @@ mod tests {
     fn watch_args_force_local_engine_and_verbatim_question() {
         let args = watch_args(
             "C:/skills/watch/watch.py",
+            "C:/tmp/capture.mp4",
             "efficient",
             "What is on the card?",
             "C:/tmp/oc_watch_report",
@@ -5487,6 +5526,7 @@ mod tests {
             args,
             vec![
                 "C:/skills/watch/watch.py",
+                "C:/tmp/capture.mp4",
                 "--engine",
                 "local",
                 "--detail",
@@ -5590,6 +5630,30 @@ mod tests {
     }
 
     #[test]
+    fn parse_watch_report_reads_watch_style_frame_lines_and_placeholder_transcript() {
+        let fixture = concat!(
+            "# watch: video report\n",
+            "## Frames\n",
+            "Frames live at: `C:/tmp/watch-abc/frames`\n",
+            "- `C:/tmp/watch-abc/frames/frame_0001.jpg` (t=00:00, reason=uniform)\n",
+            "\n",
+            "## Transcript\n",
+            "_Fallback disabled; no captions available._\n",
+        );
+        let report = parse_watch_report(fixture);
+        assert_eq!(
+            report.frames,
+            vec![WatchFrame {
+                path: "C:/tmp/watch-abc/frames/frame_0001.jpg".to_string(),
+                timestamp: "00:00".to_string(),
+            }]
+        );
+        assert!(!report.transcript_present);
+        assert!(report.transcript_cues.is_empty());
+        assert!(report.answer.is_empty());
+    }
+
+    #[test]
     fn parse_watch_report_does_not_invent_transcript_or_answer() {
         let fixture = "## Frames\n- /tmp/watch/frame_00000.png @ 1.5s\n";
         let report = parse_watch_report(fixture);
@@ -5614,5 +5678,19 @@ mod tests {
             "watch_report.md"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_bounded_command_drains_chatty_stdout() {
+        // Enough output to fill the OS pipe buffer if the parent does not read.
+        let mut cmd = Command::new("cmd");
+        cmd.args([
+            "/C",
+            "for /L %i in (1,1,4000) do @echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        ]);
+        let out = run_bounded_command(cmd, Duration::from_secs(20)).unwrap();
+        assert!(out.status.success());
+        assert!(out.stdout.len() > 64_000);
     }
 }
