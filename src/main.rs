@@ -8,13 +8,13 @@ use rmcp::transport::stdio;
 use rmcp::{ServiceExt, tool, tool_router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn adb_bin() -> String {
     if let Ok(value) = std::env::var("PHONE_HARNESS_ADB") {
@@ -56,6 +56,9 @@ struct InnerState {
     screen_fps: Mutex<f64>,
     screen_output: Mutex<Option<String>>,
     screen_handle: Mutex<Option<JoinHandle<()>>>,
+    screen_attempts: Arc<AtomicU64>,
+    watch_sessions: Mutex<HashMap<String, WatchSession>>,
+    watch_seq: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -287,6 +290,9 @@ impl PhoneHarness {
                 screen_fps: Mutex::new(4.0),
                 screen_output: Mutex::new(None),
                 screen_handle: Mutex::new(None),
+                screen_attempts: Arc::new(AtomicU64::new(0)),
+                watch_sessions: Mutex::new(HashMap::new()),
+                watch_seq: AtomicU64::new(0),
             }),
         }
     }
@@ -1685,6 +1691,521 @@ fn error_result(message: &str) -> String {
 
 fn ok_result(value: Value) -> String {
     json!({"status": "success", "result": value}).to_string()
+}
+
+const WATCH_DEFAULT_FPS: i32 = 2;
+const WATCH_MIN_FPS: i32 = 1;
+const WATCH_MAX_FPS: i32 = 4;
+const WATCH_DEFAULT_SECONDS: i32 = 30;
+const WATCH_MIN_SECONDS: i32 = 1;
+const WATCH_MAX_SECONDS: i32 = 120;
+const WATCH_DEFAULT_TIMEOUT_SECONDS: i32 = 300;
+const WATCH_MAX_TIMEOUT_SECONDS: i32 = 3600;
+const WATCH_MAX_SESSIONS: usize = 64;
+const WATCH_SETUP_HINT: &str = "Set PHONE_HARNESS_WATCH_SCRIPT to the local watch.py path (it must support --engine local) and PHONE_HARNESS_PYTHON to a Python interpreter if 'python' is not on PATH. No cloud fallback is used.";
+const FFMPEG_INSTALL_HINT: &str = "Install ffmpeg locally and make it available on PATH (Windows: winget install --id Gyan.FFmpeg, macOS: brew install ffmpeg, Debian/Ubuntu: apt install ffmpeg), or set PATH so the existing screen recorder can find it.";
+
+fn default_watch_fps() -> i32 {
+    WATCH_DEFAULT_FPS
+}
+fn default_watch_seconds() -> i32 {
+    WATCH_DEFAULT_SECONDS
+}
+fn default_watch_detail() -> String {
+    "balanced".to_string()
+}
+fn default_watch_timeout() -> i32 {
+    WATCH_DEFAULT_TIMEOUT_SECONDS
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WatchSource {
+    Url(String),
+    Path(String),
+}
+
+impl WatchSource {
+    fn label(&self) -> &'static str {
+        match self {
+            WatchSource::Url(_) => "url",
+            WatchSource::Path(_) => "path",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct WatchSession {
+    session_id: String,
+    started: Instant,
+    deadline_ms: u64,
+    max_seconds: i32,
+    frames_dir: String,
+    video_path: String,
+    fps: i32,
+    source: WatchSource,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct WatchFrame {
+    path: String,
+    timestamp: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct TranscriptCue {
+    timestamp: String,
+    text: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct WatchReport {
+    answer: String,
+    frames: Vec<WatchFrame>,
+    transcript_present: bool,
+    transcript_cues: Vec<TranscriptCue>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct WatchStartParams {
+    url: Option<String>,
+    path: Option<String>,
+    #[serde(default = "default_watch_fps")]
+    fps: i32,
+    #[serde(default = "default_watch_seconds")]
+    max_seconds: i32,
+    output_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct WatchStopParams {
+    session_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct WatchAnalyzeParams {
+    video_path: String,
+    question: String,
+    #[serde(default = "default_watch_detail")]
+    detail: String,
+    #[serde(default = "default_watch_timeout")]
+    timeout_seconds: i32,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct WatchParams {
+    url: Option<String>,
+    path: Option<String>,
+    #[serde(default = "default_watch_fps")]
+    fps: i32,
+    #[serde(default = "default_watch_seconds")]
+    max_seconds: i32,
+    output_path: Option<String>,
+    question: String,
+    #[serde(default = "default_watch_detail")]
+    detail: String,
+    #[serde(default = "default_watch_timeout")]
+    timeout_seconds: i32,
+}
+
+fn watch_error(message: &str, session_id: Option<&str>) -> String {
+    let mut value = json!({"status": "error", "message": message});
+    if let Some(id) = session_id {
+        value["session_id"] = json!(id);
+    }
+    value.to_string()
+}
+
+fn watch_error_detail(message: &str, session_id: Option<&str>, detail: &str) -> String {
+    let mut value = json!({"status": "error", "message": message, "detail": detail});
+    if let Some(id) = session_id {
+        value["session_id"] = json!(id);
+    }
+    value.to_string()
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn validate_watch_source(url: Option<&str>, path: Option<&str>) -> Result<WatchSource, String> {
+    let url = url.map(str::trim).filter(|value| !value.is_empty());
+    let path = path.map(str::trim).filter(|value| !value.is_empty());
+    match (url, path) {
+        (Some(_), Some(_)) => Err("provide exactly one of url or path".to_string()),
+        (None, None) => Err("one of url or path is required".to_string()),
+        (Some(value), None) => {
+            let lower = value.to_ascii_lowercase();
+            if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+                return Err("url must start with http:// or https://".to_string());
+            }
+            Ok(WatchSource::Url(value.to_string()))
+        }
+        (None, Some(value)) => {
+            let lower = value.to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                return Err(
+                    "path must be a local file path, not a URL; use url instead".to_string()
+                );
+            }
+            Ok(WatchSource::Path(value.to_string()))
+        }
+    }
+}
+
+fn validate_watch_fps(fps: i32) -> Result<i32, String> {
+    if (WATCH_MIN_FPS..=WATCH_MAX_FPS).contains(&fps) {
+        Ok(fps)
+    } else {
+        Err(format!(
+            "fps must be between {} and {}",
+            WATCH_MIN_FPS, WATCH_MAX_FPS
+        ))
+    }
+}
+
+fn validate_watch_seconds(seconds: i32) -> Result<i32, String> {
+    if (WATCH_MIN_SECONDS..=WATCH_MAX_SECONDS).contains(&seconds) {
+        Ok(seconds)
+    } else {
+        Err(format!(
+            "max_seconds must be between {} and {}",
+            WATCH_MIN_SECONDS, WATCH_MAX_SECONDS
+        ))
+    }
+}
+
+fn validate_watch_timeout(seconds: i32) -> Result<i32, String> {
+    if !(1..=WATCH_MAX_TIMEOUT_SECONDS).contains(&seconds) {
+        Err(format!(
+            "timeout_seconds must be between 1 and {}",
+            WATCH_MAX_TIMEOUT_SECONDS
+        ))
+    } else {
+        Ok(seconds)
+    }
+}
+
+fn validate_watch_detail(detail: &str) -> Result<String, String> {
+    let normalized = detail.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "transcript" | "efficient" | "balanced" => Ok(normalized),
+        _ => Err("detail must be transcript, efficient, or balanced".to_string()),
+    }
+}
+
+fn validate_watch_question(question: &str) -> Result<String, String> {
+    if question.trim().is_empty() {
+        Err("question is required".to_string())
+    } else {
+        Ok(question.to_string())
+    }
+}
+
+fn watch_open_command(source: &WatchSource) -> String {
+    match source {
+        WatchSource::Url(url) => format!(
+            "am start -a android.intent.action.VIEW -d {}",
+            shell_quote(url)
+        ),
+        WatchSource::Path(path) => format!(
+            "am start -a android.intent.action.VIEW -t video/* -d {}",
+            shell_quote(path)
+        ),
+    }
+}
+
+fn watch_video_path(output_path: Option<&str>, session_id: &str) -> String {
+    match output_path.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(path) => path.to_string(),
+        None => std::env::temp_dir()
+            .join(format!("oc_watch_{}.mp4", session_id))
+            .to_string_lossy()
+            .to_string(),
+    }
+}
+
+fn watch_ffmpeg_args(frames_dir: &str, fps: f64, output: &str) -> Vec<String> {
+    vec![
+        "-y".to_string(),
+        "-framerate".to_string(),
+        fps.to_string(),
+        "-i".to_string(),
+        format!(
+            "{}/frame_%05d.png",
+            frames_dir.trim_end_matches(['/', '\\'])
+        ),
+        "-c:v".to_string(),
+        "libx264".to_string(),
+        "-pix_fmt".to_string(),
+        "yuv420p".to_string(),
+        output.to_string(),
+    ]
+}
+
+fn count_watch_frames(dir: &str) -> u64 {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("png"))
+                .count() as u64
+        })
+        .unwrap_or(0)
+}
+
+fn watch_script() -> String {
+    if let Ok(value) = std::env::var("PHONE_HARNESS_WATCH_SCRIPT") {
+        let value = value.trim();
+        if !value.is_empty() {
+            return value.to_string();
+        }
+    }
+    "watch.py".to_string()
+}
+
+fn watch_python() -> String {
+    if let Ok(value) = std::env::var("PHONE_HARNESS_PYTHON") {
+        let value = value.trim();
+        if !value.is_empty() {
+            return value.to_string();
+        }
+    }
+    "python".to_string()
+}
+
+fn watch_args(script: &str, detail: &str, question: &str, out_dir: &str) -> Vec<String> {
+    vec![
+        script.to_string(),
+        "--engine".to_string(),
+        "local".to_string(),
+        "--detail".to_string(),
+        detail.to_string(),
+        "--question".to_string(),
+        question.to_string(),
+        "--out-dir".to_string(),
+        out_dir.to_string(),
+    ]
+}
+
+fn watch_out_dir() -> String {
+    std::env::temp_dir()
+        .join(format!("oc_watch_report_{}", now_ms()))
+        .to_string_lossy()
+        .to_string()
+}
+
+fn run_bounded_command(
+    mut cmd: Command,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("watch script spawn failed: {}", e))?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return child
+                    .wait_with_output()
+                    .map_err(|e| format!("watch script output failed: {}", e));
+            }
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "watch script timed out after {}s",
+                        timeout.as_secs()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(format!("watch script wait failed: {}", e)),
+        }
+    }
+}
+
+fn find_watch_report(out_dir: &str) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = match std::fs::read_dir(out_dir) {
+        Ok(entries) => entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("txt")
+                    })
+            })
+            .collect(),
+        Err(_) => return None,
+    };
+    candidates.sort();
+    let preferred = candidates.iter().find(|path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.to_ascii_lowercase().contains("report"))
+    });
+    preferred.cloned().or_else(|| candidates.into_iter().next())
+}
+
+fn is_watch_image_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".webp"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn parse_watch_timestamp(value: &str) -> Option<String> {
+    let stamp = value
+        .trim()
+        .trim_matches(|c: char| matches!(c, '[' | ']' | '|' | '(' | ')' | ' '));
+    let pattern = Regex::new(r"^\d{1,3}:\d{2}(?::\d{2})?(?:\.\d+)?$|^\d+(?:\.\d+)?s$").unwrap();
+    if pattern.is_match(stamp) {
+        Some(stamp.to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_watch_frame_line(line: &str) -> Option<WatchFrame> {
+    let body = line
+        .trim()
+        .trim_start_matches(['-', '*', '>', ' ', '\t'])
+        .trim();
+    if body.is_empty() {
+        return None;
+    }
+    let (path, stamp) = if body.starts_with('|') {
+        let cells: Vec<&str> = body
+            .split('|')
+            .map(str::trim)
+            .filter(|cell| !cell.is_empty())
+            .collect();
+        if cells.len() < 2 {
+            return None;
+        }
+        (cells[0], cells[1])
+    } else if let Some((left, right)) = body.rsplit_once('@') {
+        (left.trim(), right.trim())
+    } else {
+        return None;
+    };
+    if !is_watch_image_path(path) {
+        return None;
+    }
+    Some(WatchFrame {
+        path: path.to_string(),
+        timestamp: parse_watch_timestamp(stamp)?,
+    })
+}
+
+fn parse_transcript_cue(line: &str) -> Option<TranscriptCue> {
+    let text = line.trim();
+    if text.starts_with('[')
+        && let Some(end) = text.find(']')
+    {
+        let stamp = parse_watch_timestamp(&text[1..end])?;
+        return Some(TranscriptCue {
+            timestamp: stamp,
+            text: text[end + 1..].trim().to_string(),
+        });
+    }
+    if let Some((start, rest)) = text.split_once(" --> ") {
+        let stamp = parse_watch_timestamp(start)?;
+        let end_stamp =
+            Regex::new(r"^(?:\d{1,3}:\d{2}(?::\d{2})?(?:\.\d+)?|\d+(?:\.\d+)?s)\s+").unwrap();
+        let body = match end_stamp.find(rest) {
+            Some(matched) => &rest[matched.end()..],
+            None => rest,
+        };
+        return Some(TranscriptCue {
+            timestamp: stamp,
+            text: body.trim().to_string(),
+        });
+    }
+    None
+}
+
+fn watch_heading(line: &str) -> Option<String> {
+    let text = line.trim();
+    if !text.starts_with('#') {
+        return None;
+    }
+    let heading = text
+        .trim_start_matches('#')
+        .trim()
+        .trim_end_matches(':')
+        .trim()
+        .to_ascii_lowercase();
+    if heading.is_empty() {
+        None
+    } else {
+        Some(heading)
+    }
+}
+
+fn parse_watch_report(report: &str) -> WatchReport {
+    let mut answer_lines: Vec<String> = Vec::new();
+    let mut transcript_lines: Vec<String> = Vec::new();
+    let mut frames = Vec::new();
+    let mut cues = Vec::new();
+    let mut in_answer = false;
+    let mut in_transcript = false;
+
+    for raw in report.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            if in_answer {
+                answer_lines.push(String::new());
+            }
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix("Answer:")
+            .or_else(|| line.strip_prefix("answer:"))
+        {
+            in_answer = true;
+            in_transcript = false;
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                answer_lines.push(rest.to_string());
+            }
+            continue;
+        }
+        if let Some(heading) = watch_heading(line) {
+            in_answer = heading.contains("answer");
+            in_transcript = heading.contains("transcript");
+            continue;
+        }
+        if in_answer {
+            answer_lines.push(line.to_string());
+        }
+        if in_transcript {
+            transcript_lines.push(line.to_string());
+        }
+        if let Some(frame) = parse_watch_frame_line(line) {
+            frames.push(frame);
+        }
+        if let Some(cue) = parse_transcript_cue(line) {
+            cues.push(cue);
+        }
+    }
+    while answer_lines.last().is_some_and(String::is_empty) {
+        answer_lines.pop();
+    }
+    WatchReport {
+        answer: answer_lines.join("\n"),
+        frames,
+        transcript_present: !cues.is_empty()
+            || transcript_lines.iter().any(|line| !line.is_empty()),
+        transcript_cues: cues,
+    }
 }
 
 const OCR_INSTALL_HINT: &str = "Install Tesseract OCR locally (Windows: winget install --id UB.Mannheim.TesseractOCR, macOS: brew install tesseract, Debian/Ubuntu: apt install tesseract-ocr), or set PHONE_HARNESS_TESSERACT to a tesseract binary path.";
@@ -3484,14 +4005,17 @@ impl PhoneHarness {
         if let Ok(mut slot) = self.inner.screen_fps.lock() {
             *slot = params.fps;
         }
+        self.inner.screen_attempts.store(0, Ordering::SeqCst);
         let harness = self.clone();
         let stop_thread = stop.clone();
         let dir_thread = dir.clone();
+        let attempts_thread = self.inner.screen_attempts.clone();
         let fps_thread = params.fps.max(1.0);
         let handle = thread::spawn(move || {
             let interval = Duration::from_millis((1000.0 / fps_thread) as u64);
             let mut frame = 0u64;
             while !stop_thread.load(Ordering::SeqCst) {
+                attempts_thread.fetch_add(1, Ordering::SeqCst);
                 if let Ok(bytes) = harness.adb_bytes(&["exec-out", "screencap", "-p"])
                     && bytes.len() > 100
                 {
@@ -3538,20 +4062,8 @@ impl PhoneHarness {
             .unwrap_or_default();
         let fps = self.inner.screen_fps.lock().map(|f| *f).unwrap_or(4.0);
         let frames = std::fs::read_dir(&dir).map(|r| r.count()).unwrap_or(0);
-        let pattern = format!("{}/frame_%05d.png", dir);
         let encode = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-framerate",
-                &fps.to_string(),
-                "-i",
-                &pattern,
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-                &output,
-            ])
+            .args(watch_ffmpeg_args(&dir, fps, &output))
             .output();
         let result = match encode {
             Ok(o) if o.status.success() => {
@@ -3805,6 +4317,346 @@ impl PhoneHarness {
             "note": "offline-only check; no network request was made"
         }))
     }
+
+    #[tool(
+        description = "Open a video source on the phone and start bounded frame capture for watching"
+    )]
+    async fn phone_watch_start(&self, Parameters(params): Parameters<WatchStartParams>) -> String {
+        let source = match validate_watch_source(params.url.as_deref(), params.path.as_deref()) {
+            Ok(value) => value,
+            Err(e) => return error_result(&e),
+        };
+        let fps = match validate_watch_fps(params.fps) {
+            Ok(value) => value,
+            Err(e) => return error_result(&e),
+        };
+        let max_seconds = match validate_watch_seconds(params.max_seconds) {
+            Ok(value) => value,
+            Err(e) => return error_result(&e),
+        };
+        let session_id = format!(
+            "watch-{}-{}",
+            self.inner.watch_seq.fetch_add(1, Ordering::SeqCst) + 1,
+            now_ms()
+        );
+        let video_path = watch_video_path(params.output_path.as_deref(), &session_id);
+        let source_label = source.label().to_string();
+        if let Err(e) = self.shell(&watch_open_command(&source)) {
+            return watch_error_detail(
+                "source_open_failed",
+                Some(&session_id),
+                &format!("failed to open source on phone: {}", e),
+            );
+        }
+        let started_text = self
+            .phone_start_screen_recording(Parameters(ScreenRecordParams {
+                output_path: video_path.clone(),
+                fps: fps as f64,
+            }))
+            .await;
+        let started: Value = match serde_json::from_str(&started_text) {
+            Ok(value) => value,
+            Err(_) => {
+                return watch_error("invalid_recorder_start_response", Some(&session_id));
+            }
+        };
+        if started["status"] != "success" {
+            let reason = started["message"]
+                .as_str()
+                .unwrap_or("recorder start failed");
+            return watch_error_detail("recorder_start_failed", Some(&session_id), reason);
+        }
+        let frames_dir = started["result"]["frames_dir"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let deadline_ms = now_ms() + (max_seconds as u64) * 1000;
+        let session = WatchSession {
+            session_id: session_id.clone(),
+            started: Instant::now(),
+            deadline_ms,
+            max_seconds,
+            frames_dir,
+            video_path: video_path.clone(),
+            fps,
+            source,
+        };
+        if let Ok(mut sessions) = self.inner.watch_sessions.lock() {
+            if sessions.len() >= WATCH_MAX_SESSIONS
+                && let Some(oldest) = sessions.keys().next().cloned()
+            {
+                sessions.remove(&oldest);
+            }
+            sessions.insert(session_id.clone(), session);
+        }
+        ok_result(json!({
+            "status": "watch_capture_started",
+            "session_id": session_id,
+            "video_path": video_path,
+            "source": source_label,
+            "frames_dir": started["result"]["frames_dir"],
+            "fps": fps,
+            "max_seconds": max_seconds,
+            "deadline_unix_ms": deadline_ms,
+            "audio": false
+        }))
+    }
+
+    #[tool(description = "Stop a watch capture and encode real frames to a local video-only MP4")]
+    async fn phone_watch_stop(&self, Parameters(params): Parameters<WatchStopParams>) -> String {
+        let requested_id = params.session_id.trim();
+        let session = match self
+            .inner
+            .watch_sessions
+            .lock()
+            .ok()
+            .and_then(|sessions| sessions.get(requested_id).cloned())
+        {
+            Some(value) => value,
+            None => return error_result(&format!("unknown watch session: {}", requested_id)),
+        };
+        let session_id = session.session_id.as_str();
+        let stopped_text = self.phone_stop_screen_recording().await;
+        let frames = count_watch_frames(&session.frames_dir);
+        if frames == 0 {
+            let attempts = self.inner.screen_attempts.load(Ordering::SeqCst);
+            if attempts > 0 {
+                return watch_error_detail(
+                    "secure_window",
+                    Some(session_id),
+                    "screencap returned no pixels; no analysis was attempted",
+                );
+            }
+            return watch_error_detail(
+                "no_frames_captured",
+                Some(session_id),
+                "the recorder produced no frames; no analysis was attempted",
+            );
+        }
+        let stopped: Value = match serde_json::from_str(&stopped_text) {
+            Ok(value) => value,
+            Err(_) => {
+                return watch_error_detail(
+                    "encode_failed",
+                    Some(session_id),
+                    "invalid recorder stop response",
+                );
+            }
+        };
+        if stopped["status"] != "success" {
+            let reason = stopped["message"]
+                .as_str()
+                .unwrap_or("ffmpeg encoding failed");
+            return watch_error_detail(
+                "encode_failed",
+                Some(session_id),
+                &format!("{}\n{}", reason, FFMPEG_INSTALL_HINT),
+            );
+        }
+        let elapsed = session.started.elapsed();
+        let bytes = std::fs::metadata(&session.video_path)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        ok_result(json!({
+            "session_id": session_id,
+            "video_path": session.video_path,
+            "frames": frames,
+            "bytes": bytes,
+            "fps": session.fps,
+            "max_seconds": session.max_seconds,
+            "duration_real": elapsed.as_secs_f64(),
+            "truncated": now_ms() >= session.deadline_ms,
+            "source": session.source.label(),
+            "audio": false
+        }))
+    }
+
+    #[tool(
+        description = "Analyze a captured video with the local watch script; never uses a cloud engine"
+    )]
+    async fn phone_watch_analyze(
+        &self,
+        Parameters(params): Parameters<WatchAnalyzeParams>,
+    ) -> String {
+        let question = match validate_watch_question(&params.question) {
+            Ok(value) => value,
+            Err(e) => return error_result(&e),
+        };
+        let detail = match validate_watch_detail(&params.detail) {
+            Ok(value) => value,
+            Err(e) => return error_result(&e),
+        };
+        let timeout = match validate_watch_timeout(params.timeout_seconds) {
+            Ok(value) => value,
+            Err(e) => return error_result(&e),
+        };
+        let video_path = params.video_path.trim();
+        if !std::path::Path::new(video_path).is_file() {
+            return error_result(&format!("video_path is not a regular file: {}", video_path));
+        }
+        let out_dir = watch_out_dir();
+        if let Err(e) = std::fs::create_dir_all(&out_dir) {
+            return error_result(&format!("cannot create watch out-dir: {}", e));
+        }
+        let mut cmd = Command::new(watch_python());
+        cmd.args(watch_args(&watch_script(), &detail, &question, &out_dir));
+        let output = match run_bounded_command(cmd, Duration::from_secs(timeout as u64)) {
+            Ok(value) => value,
+            Err(e) => {
+                return error_result(&format!("{}\n{}", e, WATCH_SETUP_HINT));
+            }
+        };
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let tail: String = stderr
+                .chars()
+                .rev()
+                .take(400)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            return error_result(&format!(
+                "watch script failed (exit {}): {}\n{}",
+                output.status, tail, WATCH_SETUP_HINT
+            ));
+        }
+        let (report_text, report_path) = match find_watch_report(&out_dir) {
+            Some(path) => (
+                std::fs::read_to_string(&path).unwrap_or_default(),
+                path.to_string_lossy().to_string(),
+            ),
+            None => (
+                String::from_utf8_lossy(&output.stdout).to_string(),
+                String::new(),
+            ),
+        };
+        if report_text.trim().is_empty() {
+            return error_result("watch script produced no report");
+        }
+        let report = parse_watch_report(&report_text);
+        ok_result(json!({
+            "answer": report.answer,
+            "frames": serde_json::to_value(&report.frames).unwrap_or_else(|_| json!([])),
+            "transcript_present": report.transcript_present,
+            "transcript_cues": serde_json::to_value(&report.transcript_cues).unwrap_or_else(|_| json!([])),
+            "report_path": report_path,
+            "engine": "local",
+            "audio": false
+        }))
+    }
+
+    #[tool(
+        description = "Capture a phone video, encode it locally, and answer a question from real frames"
+    )]
+    async fn phone_watch(&self, Parameters(params): Parameters<WatchParams>) -> String {
+        let question = match validate_watch_question(&params.question) {
+            Ok(value) => value,
+            Err(e) => return error_result(&e),
+        };
+        let detail = match validate_watch_detail(&params.detail) {
+            Ok(value) => value,
+            Err(e) => return error_result(&e),
+        };
+        let timeout = match validate_watch_timeout(params.timeout_seconds) {
+            Ok(value) => value,
+            Err(e) => return error_result(&e),
+        };
+        let fps = match validate_watch_fps(params.fps) {
+            Ok(value) => value,
+            Err(e) => return error_result(&e),
+        };
+        let max_seconds = match validate_watch_seconds(params.max_seconds) {
+            Ok(value) => value,
+            Err(e) => return error_result(&e),
+        };
+        if let Err(e) = validate_watch_source(params.url.as_deref(), params.path.as_deref()) {
+            return error_result(&e);
+        }
+        let started_text = self
+            .phone_watch_start(Parameters(WatchStartParams {
+                url: params.url.clone(),
+                path: params.path.clone(),
+                fps,
+                max_seconds,
+                output_path: params.output_path.clone(),
+            }))
+            .await;
+        let started: Value = match serde_json::from_str(&started_text) {
+            Ok(value) => value,
+            Err(_) => return error_result("invalid watch start response"),
+        };
+        if started["status"] != "success" {
+            return started_text;
+        }
+        let session_id = started["result"]["session_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let video_path = started["result"]["video_path"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        tokio::time::sleep(Duration::from_secs(max_seconds as u64)).await;
+        let stopped_text = self
+            .phone_watch_stop(Parameters(WatchStopParams {
+                session_id: session_id.clone(),
+            }))
+            .await;
+        let stopped: Value = match serde_json::from_str(&stopped_text) {
+            Ok(value) => value,
+            Err(_) => {
+                return watch_error_detail(
+                    "invalid_watch_stop_response",
+                    Some(&session_id),
+                    "capture state is preserved for retry",
+                );
+            }
+        };
+        if stopped["status"] != "success" {
+            let mut error = stopped.clone();
+            let retry = "capture state is preserved; retry phone_watch_stop or phone_watch_analyze";
+            let detail = stopped["detail"].as_str().unwrap_or("");
+            error["detail"] = json!(format!("{} {}", detail, retry).trim());
+            error["session_id"] = json!(session_id);
+            return error.to_string();
+        }
+        let analyzed_text = self
+            .phone_watch_analyze(Parameters(WatchAnalyzeParams {
+                video_path: video_path.clone(),
+                question: question.clone(),
+                detail,
+                timeout_seconds: timeout,
+            }))
+            .await;
+        let mut analyzed: Value = match serde_json::from_str(&analyzed_text) {
+            Ok(value) => value,
+            Err(_) => {
+                return watch_error_detail(
+                    "invalid_watch_analyze_response",
+                    Some(&session_id),
+                    "capture state is preserved for retry",
+                );
+            }
+        };
+        if analyzed["status"] != "success" {
+            analyzed["session_id"] = json!(session_id);
+            analyzed["video_path"] = json!(video_path);
+            analyzed["capture"] = json!(stopped["result"]);
+            return analyzed.to_string();
+        }
+        analyzed["result"]["capture"] = json!({
+            "session_id": session_id,
+            "video_path": video_path,
+            "frames": stopped["result"]["frames"],
+            "bytes": stopped["result"]["bytes"],
+            "fps": stopped["result"]["fps"],
+            "duration_real": stopped["result"]["duration_real"],
+            "truncated": stopped["result"]["truncated"],
+            "audio": false
+        });
+        analyzed.to_string()
+    }
 }
 
 #[tokio::main]
@@ -3833,6 +4685,9 @@ mod tests {
                 screen_fps: Mutex::new(4.0),
                 screen_output: Mutex::new(None),
                 screen_handle: Mutex::new(None),
+                screen_attempts: Arc::new(AtomicU64::new(0)),
+                watch_sessions: Mutex::new(HashMap::new()),
+                watch_seq: AtomicU64::new(0),
             }),
         }
     }
@@ -4540,5 +5395,224 @@ mod tests {
     fn version_constant_matches_package_version() {
         assert_eq!(PHONE_HARNESS_VERSION, env!("CARGO_PKG_VERSION"));
         assert!(!PHONE_HARNESS_VERSION.is_empty());
+    }
+
+    #[test]
+    fn watch_source_requires_exactly_one_source_and_http_url() {
+        assert_eq!(
+            validate_watch_source(Some("https://example.test/v.mp4"), Some("/sdcard/v.mp4"))
+                .unwrap_err(),
+            "provide exactly one of url or path"
+        );
+        assert_eq!(
+            validate_watch_source(None, None).unwrap_err(),
+            "one of url or path is required"
+        );
+        assert!(validate_watch_source(Some("ftp://example.test/v.mp4"), None).is_err());
+        assert!(validate_watch_source(Some("plain text"), None).is_err());
+        assert_eq!(
+            validate_watch_source(Some("  http://example.test/v.mp4  "), None).unwrap(),
+            WatchSource::Url("http://example.test/v.mp4".to_string())
+        );
+        assert_eq!(
+            validate_watch_source(None, Some(" /sdcard/videos/clip.mp4 ")).unwrap(),
+            WatchSource::Path("/sdcard/videos/clip.mp4".to_string())
+        );
+        assert!(validate_watch_source(None, Some("https://example.test/v.mp4")).is_err());
+    }
+
+    #[test]
+    fn watch_numeric_and_text_params_are_bounded() {
+        assert_eq!(validate_watch_fps(1).unwrap(), 1);
+        assert_eq!(validate_watch_fps(4).unwrap(), 4);
+        assert!(validate_watch_fps(0).is_err());
+        assert!(validate_watch_fps(5).is_err());
+        assert_eq!(validate_watch_seconds(30).unwrap(), 30);
+        assert!(validate_watch_seconds(0).is_err());
+        assert!(validate_watch_seconds(121).is_err());
+        assert_eq!(validate_watch_timeout(300).unwrap(), 300);
+        assert!(validate_watch_timeout(0).is_err());
+        assert!(validate_watch_timeout(3601).is_err());
+        assert_eq!(validate_watch_detail(" BALANCED ").unwrap(), "balanced");
+        assert_eq!(validate_watch_detail("transcript").unwrap(), "transcript");
+        assert!(validate_watch_detail("cloud").is_err());
+        assert_eq!(
+            validate_watch_question("  What happens next?  ").unwrap(),
+            "  What happens next?  "
+        );
+        assert!(validate_watch_question("   ").is_err());
+    }
+
+    #[test]
+    fn watch_open_command_uses_view_intent_and_video_mime_for_local_files() {
+        let url = WatchSource::Url("https://example.test/v.mp4".to_string());
+        let path = WatchSource::Path("/sdcard/DCIM/clip.mp4".to_string());
+        let url_cmd = watch_open_command(&url);
+        assert!(url_cmd.contains("-a android.intent.action.VIEW"));
+        assert!(url_cmd.contains("-d 'https://example.test/v.mp4'"));
+        assert!(!url_cmd.contains("-t video/*"));
+        let path_cmd = watch_open_command(&path);
+        assert!(path_cmd.contains("-t video/*"));
+        assert!(path_cmd.contains("-d '/sdcard/DCIM/clip.mp4'"));
+    }
+
+    #[test]
+    fn watch_ffmpeg_args_match_the_existing_recorder_pipeline() {
+        assert_eq!(
+            watch_ffmpeg_args("C:/tmp/oc_screen", 2.0, "C:/tmp/watch.mp4"),
+            vec![
+                "-y",
+                "-framerate",
+                "2",
+                "-i",
+                "C:/tmp/oc_screen/frame_%05d.png",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "C:/tmp/watch.mp4",
+            ]
+        );
+    }
+
+    #[test]
+    fn watch_args_force_local_engine_and_verbatim_question() {
+        let args = watch_args(
+            "C:/skills/watch/watch.py",
+            "efficient",
+            "What is on the card?",
+            "C:/tmp/oc_watch_report",
+        );
+        assert_eq!(
+            args,
+            vec![
+                "C:/skills/watch/watch.py",
+                "--engine",
+                "local",
+                "--detail",
+                "efficient",
+                "--question",
+                "What is on the card?",
+                "--out-dir",
+                "C:/tmp/oc_watch_report",
+            ]
+        );
+        assert!(args.iter().any(|arg| arg == "local"));
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.to_ascii_lowercase().contains("gemini"))
+        );
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.to_ascii_lowercase().contains("cloud"))
+        );
+    }
+
+    #[test]
+    fn watch_video_path_defaults_to_a_temporary_mp4() {
+        let generated = watch_video_path(None, "watch-7-12345");
+        assert!(generated.ends_with("oc_watch_watch-7-12345.mp4"));
+        assert_eq!(
+            watch_video_path(Some(" C:/out/watch.mp4 "), "watch-7-12345"),
+            "C:/out/watch.mp4"
+        );
+    }
+
+    #[test]
+    fn watch_secure_window_error_is_explicit_and_preserves_session() {
+        let text = watch_error_detail(
+            "secure_window",
+            Some("watch-1-42"),
+            "screencap returned no pixels; no analysis was attempted",
+        );
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["status"], "error");
+        assert_eq!(value["message"], "secure_window");
+        assert_eq!(value["session_id"], "watch-1-42");
+        assert!(
+            value["detail"]
+                .as_str()
+                .unwrap()
+                .contains("no analysis was attempted")
+        );
+        let plain: Value = serde_json::from_str(&watch_error("no_frames_captured", None)).unwrap();
+        assert_eq!(plain["message"], "no_frames_captured");
+        assert!(plain.get("session_id").is_none());
+    }
+
+    #[test]
+    fn parse_watch_report_extracts_real_frames_cues_and_answer() {
+        let fixture = concat!(
+            "# Watch report\n",
+            "## Frames\n",
+            "- /tmp/watch/frame_00000.png @ 00:00.500\n",
+            "| /tmp/watch/frame_00001.png | 00:01.250 |\n",
+            "not a frame line\n",
+            "\n",
+            "## Transcript\n",
+            "[00:00.500] hello world\n",
+            "00:01.250 --> 00:02.500 second line\n",
+            "\n",
+            "## Answer\n",
+            "The cat sits on the mat.\n",
+        );
+        let report = parse_watch_report(fixture);
+        assert_eq!(
+            report.frames,
+            vec![
+                WatchFrame {
+                    path: "/tmp/watch/frame_00000.png".to_string(),
+                    timestamp: "00:00.500".to_string(),
+                },
+                WatchFrame {
+                    path: "/tmp/watch/frame_00001.png".to_string(),
+                    timestamp: "00:01.250".to_string(),
+                },
+            ]
+        );
+        assert_eq!(
+            report.transcript_cues,
+            vec![
+                TranscriptCue {
+                    timestamp: "00:00.500".to_string(),
+                    text: "hello world".to_string(),
+                },
+                TranscriptCue {
+                    timestamp: "00:01.250".to_string(),
+                    text: "second line".to_string(),
+                },
+            ]
+        );
+        assert!(report.transcript_present);
+        assert_eq!(report.answer, "The cat sits on the mat.");
+    }
+
+    #[test]
+    fn parse_watch_report_does_not_invent_transcript_or_answer() {
+        let fixture = "## Frames\n- /tmp/watch/frame_00000.png @ 1.5s\n";
+        let report = parse_watch_report(fixture);
+        assert!(!report.transcript_present);
+        assert!(report.transcript_cues.is_empty());
+        assert!(report.answer.is_empty());
+        assert_eq!(report.frames[0].timestamp, "1.5s");
+        let inline = parse_watch_report("Answer: short answer\n");
+        assert_eq!(inline.answer, "short answer");
+        assert!(!inline.transcript_present);
+    }
+
+    #[test]
+    fn find_watch_report_prefers_a_report_file() {
+        let dir = std::env::temp_dir().join(format!("oc_watch_test_{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("notes.txt"), "notes").unwrap();
+        std::fs::write(dir.join("watch_report.md"), "## Answer\nreal").unwrap();
+        let found = find_watch_report(&dir.to_string_lossy()).unwrap();
+        assert_eq!(
+            found.file_name().unwrap().to_string_lossy(),
+            "watch_report.md"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
