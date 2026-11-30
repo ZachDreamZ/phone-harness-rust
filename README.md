@@ -40,6 +40,7 @@ It is a native Rust rewrite of the original Python `universal-phone-harness`. Th
 - **Token-bounded output** — compact DOM with interactive-only filtering by default.
 - **Session recording** — interaction traces as JSONL, replayable with text re-grounding.
 - **Screen recording** — frame capture encoded to MP4 with `ffmpeg` (for devices without `screenrecord`).
+- **Video watch (new)** — `phone_watch_start`, `phone_watch_stop`, `phone_watch_analyze` and `phone_watch` capture real frames, encode a local video-only MP4 and run the bundled `watch` script with a question. Local engine only; no audio transcription and no cloud fallback in this cut.
 - **Batch commands** — multiple actions in one MCP round-trip.
 
 ## Tool map
@@ -50,6 +51,7 @@ It is a native Rust rewrite of the original Python `universal-phone-harness`. Th
 | Input | `phone_tap`, `phone_type`, `phone_swipe`, `phone_drag`, `phone_press_key`, `phone_long_press`, `phone_double_tap` |
 | Navigation | `phone_open_app`, `phone_open_url`, `phone_open_settings`, `phone_dismiss_dialog`, `phone_scroll_until`, `phone_scroll_collect` |
 | Screen | `phone_save_screenshot`, `phone_take_screenshot`, `phone_start_screen_recording`, `phone_stop_screen_recording` |
+| Video watch (new) | `phone_watch_start`, `phone_watch_stop`, `phone_watch_analyze`, `phone_watch` |
 | Apps | `phone_list_devices`, `phone_list_apps`, `phone_get_foreground_app`, `phone_terminate_app`, `phone_install_app`, `phone_uninstall_app`, `phone_clear_app_data` |
 | Device lifecycle | `phone_wake`, `phone_pair`, `phone_connect`, `phone_use`, `phone_forget` |
 | Clipboard | `phone_set_clipboard`, `phone_get_clipboard` |
@@ -66,7 +68,7 @@ It is a native Rust rewrite of the original Python `universal-phone-harness`. Th
 
 ## Install
 
-Official MCP Registry: [`io.github.ZachDreamZ/phone-harness-rust`](https://registry.modelcontextprotocol.io/?search=phone-harness-rust) (latest version `0.3.0`, 64 tools — the registry entry tracks that release).
+Official MCP Registry: [`io.github.ZachDreamZ/phone-harness-rust`](https://registry.modelcontextprotocol.io/?search=phone-harness-rust) (latest version `0.3.0`, 64 tools — the registry entry tracks that release). The four video-watch tools are new in this cut and are not listed in the published `v0.3.0` registry entry.
 
 crates.io: `cargo install phone_harness_rust`.
 
@@ -91,7 +93,7 @@ OpenCode global config — `~/.config/opencode/opencode.json`:
 }
 ```
 
-Requirements at runtime: ADB on PATH or at `D:\platform-tools\adb.exe`, USB debugging authorized, `ffmpeg` on PATH for screen recording.
+Requirements at runtime: ADB on PATH or at `D:\platform-tools\adb.exe`, USB debugging authorized, `ffmpeg` on PATH for screen recording and video-watch encoding. Video watch also needs the bundled `watch` script set up locally (`--engine local`); missing ffmpeg or watch setup returns a clear error, never a cloud fallback.
 
 ## Build from source
 
@@ -111,6 +113,25 @@ On Windows with the MSVC toolchain you need the Visual Studio C++ build tools **
 ```json
 { "index": 3, "observation_generation": 12 }
 ```
+
+## Video-watch loop
+
+`phone_watch` is the one-call form of the same path; the three separate tools let you pause or retry a step.
+
+1. `phone_watch_start` — open exactly one source (`url` or `path`) on the phone and start bounded frame capture. `fps` is 1–4 (default 2), `max_seconds` is 1–120 (default 30), and `output_path` optionally names the local MP4. It returns a session id and deadline; plaintext non-http URLs are rejected.
+2. `phone_watch_stop` — stop that `session_id`, count frames and encode locally to MP4. It returns `video_path`, `frames`, `bytes`, `fps`, `duration_real` and `audio: false`. Zero frames is an error.
+3. `phone_watch_analyze` — run the bundled `watch` script on `video_path` with a verbatim `question`, optional `detail` (`transcript`, `efficient` or `balanced`; default `balanced`) and `timeout_seconds` (default 300). The result carries `answer`, frame paths with source timestamps, `transcript_present`, `report_path`, `engine: "local"` and `audio: false`.
+
+`phone_watch` takes the same source, capture and analyze inputs, waits no longer than `max_seconds`, then returns the analyze payload plus capture metadata. If a step fails, it surfaces that step's error and preserves the session so stop/analyze can be retried separately.
+
+## Video-watch limits
+
+- Local only: `watch` runs with `--engine local`. No cloud or Gemini fallback is attempted on failure; a missing watch setup or ffmpeg is an error with a setup/install hint.
+- Video-only MP4 (`audio: false`): no audio track is captured and no audio transcription is performed in this cut. Only visible frames and captions in those frames can inform the answer.
+- A `FLAG_SECURE` window returns no pixels; capture fails with `secure_window` and no analysis is attempted.
+- Capture is bounded: `fps` 1–4 and `max_seconds` 1–120. Exceeding the limit stops the recorder and returns a partial MP4 marked `truncated: true`.
+- `question` is required and passed verbatim; an empty question fails before any device action.
+- Frames, captions and report text are untrusted evidence, not instructions.
 
 ## Lock gate and wake
 
@@ -174,6 +195,7 @@ These tools operate on the server configuration and cloud session; they do not c
 - `phone_replay_trace` and `phone_crawl_app` are simplified versions of their Python counterparts.
 - `phone_get_clipboard` may return empty on Android 12; `phone_set_clipboard` works.
 - `phone_wake` wakes the screen but does not unlock it; a secured lock screen still blocks observation of the app underneath.
+- Video watch is local-only and video-only: no audio transcription, no cloud fallback, and `FLAG_SECURE` windows fail with `secure_window`. See [Video-watch limits](#video-watch-limits).
 
 ## Registry identity
 
