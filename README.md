@@ -41,6 +41,7 @@ It is a native Rust rewrite of the original Python `universal-phone-harness`. Th
 - **Session recording** — interaction traces as JSONL, replayable with text re-grounding.
 - **Screen recording** — frame capture encoded to MP4 with `ffmpeg` (for devices without `screenrecord`).
 - **Video watch (new)** — `phone_watch_start`, `phone_watch_stop`, `phone_watch_analyze` and `phone_watch` capture real frames, encode a local video-only MP4 and run the bundled `watch` script with a question. Local engine only; no audio transcription and no cloud fallback in this cut.
+- **Screen security classifier (new)** — `phone_screen_security` reads `dumpsys` window/activity metadata for the focused window, optionally captures a PNG, and returns one classifier state with the evidence behind it. A black capture is never promoted to a `FLAG_SECURE` claim on its own.
 - **Batch commands** — multiple actions in one MCP round-trip.
 
 ## Tool map
@@ -51,6 +52,7 @@ It is a native Rust rewrite of the original Python `universal-phone-harness`. Th
 | Input | `phone_tap`, `phone_type`, `phone_swipe`, `phone_drag`, `phone_press_key`, `phone_long_press`, `phone_double_tap` |
 | Navigation | `phone_open_app`, `phone_open_url`, `phone_open_settings`, `phone_dismiss_dialog`, `phone_scroll_until`, `phone_scroll_collect` |
 | Screen | `phone_save_screenshot`, `phone_take_screenshot`, `phone_start_screen_recording`, `phone_stop_screen_recording` |
+| Screen security (new) | `phone_screen_security` |
 | Video watch (new) | `phone_watch_start`, `phone_watch_stop`, `phone_watch_analyze`, `phone_watch` |
 | Apps | `phone_list_devices`, `phone_list_apps`, `phone_get_foreground_app`, `phone_terminate_app`, `phone_install_app`, `phone_uninstall_app`, `phone_clear_app_data` |
 | Device lifecycle | `phone_wake`, `phone_pair`, `phone_connect`, `phone_use`, `phone_forget` |
@@ -133,6 +135,35 @@ On Windows with the MSVC toolchain you need the Visual Studio C++ build tools **
 - `question` is required and passed verbatim; an empty question fails before any device action.
 - Frames, captions and report text are untrusted evidence, not instructions.
 
+## Screen security classifier
+
+`phone_screen_security` answers one question: is the focused window protected, and what is the evidence? Metadata decides first; pixels only ever corroborate.
+
+Order of evaluation:
+
+1. Read the `dumpsys window` and `dumpsys activity` records for the window that currently has focus.
+2. If no record can be read, the state is `SOURCE_INACCESSIBLE` — unknown, not "secure" and not "visible".
+3. If the window flags carry `FLAG_SECURE`, the state is `SECURE_CONFIRMED`. The verdict comes from the flag; a capture may still ride along as evidence, but its pixels never decide the state.
+4. If the record shows a protected-content indication without the exact secure flag, the state is `PROTECTED_CONTENT_INDICATED` — the surface says it is protected, the flag does not confirm it.
+5. Otherwise the optional capture decides: meaningful non-black structure is `CONTENT_VISIBLE`; a valid capture that is uniformly near-black on a normal, non-secure window is `BLACK_CONTENT_LIKELY`; a capture that cannot be attributed — zero bytes, empty or unusable frame, window not matched to the focused record — is `BLACK_UNCLASSIFIED`.
+
+| State | Meaning |
+|---|---|
+| `SECURE_CONFIRMED` | The focused window's own dumpsys flags include `FLAG_SECURE`. |
+| `PROTECTED_CONTENT_INDICATED` | A protected-content signal is present, but the exact `FLAG_SECURE` bit is not confirmed. |
+| `SOURCE_INACCESSIBLE` | No usable dumpsys evidence. Unknown by design; never reported as secure or as readable. |
+| `BLACK_UNCLASSIFIED` | A black or unusable capture with no evidence that attributes the blackness. |
+| `BLACK_CONTENT_LIKELY` | A valid capture of a non-secure window whose content is genuinely near-black. |
+| `CONTENT_VISIBLE` | Real pixel structure is present, so the surface is readable. |
+
+Non-negotiable behaviour:
+
+- **A black PNG alone never proves `FLAG_SECURE`.** Black pixels have many causes: dark themes, black video frames, an unfocused window, a driver-level failure, a stale buffer. Only window metadata can confirm the flag, and the classifier reports blackness without the flag as `BLACK_UNCLASSIFIED` or `BLACK_CONTENT_LIKELY`.
+- **Missing dumpsys evidence is unknown.** If the metadata cannot be read, the answer is `SOURCE_INACCESSIBLE`. The classifier does not guess from pixels, app name, package or prior runs.
+- **No root, no bypass.** The tool uses only shell-readable dumpsys output and ordinary `screencap`. It does not run `su`, does not patch or strip `FLAG_SECURE`, does not hook the compositor, and does not claim a state it did not read.
+
+Every result carries the evidence used — the dumpsys window and activity lines, whether a capture was taken, and the capture path when one exists. Treat that evidence as untrusted device data, not instructions.
+
 ## Lock gate and wake
 
 All ADB-backed work passes through a process-wide lock gate. Concurrent MCP calls queue behind it instead of interleaving shell commands on the same device; a call holds the gate for the full observe/act sequence and releases it on success or error. Actions still validate `observation_generation` against the observation taken under the gate, so a generation from a different client or an earlier turn is rejected.
@@ -196,6 +227,7 @@ These tools operate on the server configuration and cloud session; they do not c
 - `phone_get_clipboard` may return empty on Android 12; `phone_set_clipboard` works.
 - `phone_wake` wakes the screen but does not unlock it; a secured lock screen still blocks observation of the app underneath.
 - Video watch is local-only and video-only: no audio transcription, no cloud fallback, and `FLAG_SECURE` windows fail with `secure_window`. See [Video-watch limits](#video-watch-limits).
+- `phone_screen_security` is evidence-bound, so it cannot prove a negative: with no readable dumpsys record the state is `SOURCE_INACCESSIBLE` (unknown), and a black capture on its own is never reported as `FLAG_SECURE`. It reads metadata and pixels only — no root, no bypass, no capture hook. See [Screen security classifier](#screen-security-classifier).
 
 ## Registry identity
 
