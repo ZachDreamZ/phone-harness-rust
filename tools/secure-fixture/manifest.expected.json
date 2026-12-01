@@ -1,0 +1,67 @@
+{
+  "description": "Expected labels and observable markers for the FLAG_SECURE fixture. Every value here is asserted by run-fixtures.ps1 against live adb output; nothing is pre-recorded.",
+  "serial": "emulator-5554",
+  "avd": "mira_phone",
+  "sdk": 30,
+  "display": {
+    "width": 1080,
+    "height": 1920,
+    "densityDpi": 420
+  },
+  "package": "com.bench.securefixture",
+  "activities": {
+    "normal": {
+      "activity": "NormalActivity",
+      "component": "com.bench.securefixture/com.bench.securefixture.NormalActivity",
+      "adbComponent": "com.bench.securefixture/.NormalActivity",
+      "label": "fixture normal (no FLAG_SECURE)",
+      "expectedWindowFlagsContains": [
+        "HARDWARE_ACCELERATED",
+        "LAYOUT_IN_SCREEN"
+      ],
+      "expectedWindowFlagsExcludes": [
+        "SECURE"
+      ],
+      "expectedSurfaceFlingerLayer": {
+        "name": "com.bench.securefixture/com.bench.securefixture.NormalActivity#0",
+        "isSecure": false
+      },
+      "expectedCapture": {
+        "kind": "real_image",
+        "bytes": ">0",
+        "width": 1080,
+        "height": 1920,
+        "minDistinctColours": 8,
+        "minMeanLuma": 40,
+        "why": "the animated 32-band pattern plus sweeping white bar must be visible in the capture"
+      }
+    },
+    "secure": {
+      "activity": "SecureActivity",
+      "component": "com.bench.securefixture/com.bench.securefixture.SecureActivity",
+      "adbComponent": "com.bench.securefixture/.SecureActivity",
+      "label": "fixture secure (FLAG_SECURE)",
+      "setFlags": "getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)",
+      "expectedWindowFlagsContains": [
+        "SECURE",
+        "HARDWARE_ACCELERATED"
+      ],
+      "expectedSurfaceFlingerLayer": {
+        "name": "com.bench.securefixture/com.bench.securefixture.SecureActivity#0",
+        "isSecure": true
+      },
+      "expectedCapture": {
+        "kind": "suppressed",
+        "bytes": "0 or black png",
+        "maxMeanLuma": 12,
+        "why": "a FLAG_SECURE window must never yield readable pixels; this AVD returns an empty capture (0 bytes), other builds return a uniformly black PNG"
+      }
+    }
+  },
+  "notes": [
+    "Both activities inflate the same PatternView, so the visual content is identical by construction and only the window flag differs.",
+    "The normal capture is a real animated frame, so its SHA-256 differs run to run; assertions use image shape, distinct colours and mean luma, not a fixed hash.",
+    "dumpsys window windows shows the flag on the mAttrs fl= line; dumpsys SurfaceFlinger shows per-layer isSecure= for the fixture layer.",
+    "dumpsys activity activities shows the resumed ActivityRecord and current focus, which proves which activity was on screen when the capture was taken."
+  ]
+}

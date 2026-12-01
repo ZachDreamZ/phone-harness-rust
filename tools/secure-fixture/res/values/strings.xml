@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">secure-fixture</string>
+    <string name="normal_label">fixture normal (no FLAG_SECURE)</string>
+    <string name="secure_label">fixture secure (FLAG_SECURE)</string>
+</resources>
