@@ -1,0 +1,148 @@
+﻿{
+    "generatedAt":  "2026-12-01T10:43:14Z",
+    "serial":  "emulator-5554",
+    "sdk":  30,
+    "model":  "sdk_gphone_x86_64",
+    "avd":  "mira_phone",
+    "package":  "com.bench.securefixture",
+    "apk":  {
+                "path":  "D:\\workspace\\phone-harness-wt3\\emufix\\tools\\secure-fixture\\out\\secure-fixture.apk",
+                "bytes":  12691,
+                "sha256":  "D52C97DA2C1E5A3334256F7771DB83933CFC018FC086BEBEF360AD95D71780AD"
+            },
+    "captureCommand":  "adb -s emulator-5554 exec-out screencap -p \u003e artifacts/\u003cmode\u003e.png",
+    "deviceChanges":  [
+                          "system screen_off_timeout=2147483647",
+                          "KEYCODE_WAKEUP + dismiss-keyguard before each capture"
+                      ],
+    "modes":  {
+                  "normal":  {
+                                 "component":  "com.bench.securefixture/com.bench.securefixture.NormalActivity",
+                                 "label":  "fixture normal (no FLAG_SECURE)",
+                                 "launch":  "Starting: Intent { cmp=com.bench.securefixture/.NormalActivity } | Status: ok | LaunchState: COLD | Activity: com.bench.securefixture/.NormalActivity | TotalTime: 297 | WaitTime: 298 | Complete",
+                                 "capture":  {
+                                                 "file":  "normal.png",
+                                                 "bytes":  23202,
+                                                 "sha256":  "25579040CDA8C63AB89426DCC598364DCF4A3EDDD3C93F1E47CC787FA7051454",
+                                                 "width":  1080,
+                                                 "height":  1920,
+                                                 "meanLuma":  134.02,
+                                                 "distinctColours":  38
+                                             },
+                                 "dumps":  {
+                                               "file":  "normal.txt",
+                                               "bytes":  167182,
+                                               "sha256":  "88397F35D421C7A3D2D03C5D9F5896D978C38BD1264C3067E4649021F6675B01"
+                                           },
+                                 "windowFlags":  "fl=KEEP_SCREEN_ON LAYOUT_IN_SCREEN LAYOUT_INSET_DECOR SPLIT_TOUCH HARDWARE_ACCELERATED DRAWS_SYSTEM_BAR_BACKGROUNDS",
+                                 "surfaceFlingerLayerSecure":  "false",
+                                 "resumedActivity":  "mResumedActivity: ActivityRecord{dce0373 u0 com.bench.securefixture/.NormalActivity t28}",
+                                 "currentFocus":  "mCurrentFocus=Window{b74e27f u0 com.bench.securefixture/com.bench.securefixture.NormalActivity}"
+                             },
+                  "secure":  {
+                                 "component":  "com.bench.securefixture/com.bench.securefixture.SecureActivity",
+                                 "label":  "fixture secure (FLAG_SECURE)",
+                                 "launch":  "Starting: Intent { cmp=com.bench.securefixture/.SecureActivity } | Status: ok | LaunchState: COLD | Activity: com.bench.securefixture/.SecureActivity | TotalTime: 264 | WaitTime: 266 | Complete",
+                                 "capture":  {
+                                                 "file":  "secure.png",
+                                                 "bytes":  0,
+                                                 "sha256":  null,
+                                                 "width":  null,
+                                                 "height":  null,
+                                                 "meanLuma":  null,
+                                                 "distinctColours":  null
+                                             },
+                                 "dumps":  {
+                                               "file":  "secure.txt",
+                                               "bytes":  167189,
+                                               "sha256":  "8A015312E805B67F3604A64A0BD3746F71C47BFEB030BDA6D8F26E83E054FF40"
+                                           },
+                                 "windowFlags":  "fl=KEEP_SCREEN_ON LAYOUT_IN_SCREEN SECURE LAYOUT_INSET_DECOR SPLIT_TOUCH HARDWARE_ACCELERATED DRAWS_SYSTEM_BAR_BACKGROUNDS",
+                                 "surfaceFlingerLayerSecure":  "true",
+                                 "resumedActivity":  "mResumedActivity: ActivityRecord{df6fee3 u0 com.bench.securefixture/.SecureActivity t29}",
+                                 "currentFocus":  "mCurrentFocus=Window{abe1f6c u0 com.bench.securefixture/com.bench.securefixture.SecureActivity}"
+                             }
+              },
+    "checks":  [
+                   {
+                       "name":  "normal.capture_shape",
+                       "status":  "PASS",
+                       "detail":  "kind=real_image bytes=23202 size=1080x1920 meanLuma=134.02"
+                   },
+                   {
+                       "name":  "normal.resumed",
+                       "status":  "PASS",
+                       "detail":  "mResumedActivity: ActivityRecord{dce0373 u0 com.bench.securefixture/.NormalActivity t28}"
+                   },
+                   {
+                       "name":  "normal.currentFocus",
+                       "status":  "PASS",
+                       "detail":  "mCurrentFocus=Window{b74e27f u0 com.bench.securefixture/com.bench.securefixture.NormalActivity}"
+                   },
+                   {
+                       "name":  "normal.flags_line_found",
+                       "status":  "PASS",
+                       "detail":  "fl=KEEP_SCREEN_ON LAYOUT_IN_SCREEN LAYOUT_INSET_DECOR SPLIT_TOUCH HARDWARE_ACCELERATED DRAWS_SYSTEM_BAR_BACKGROUNDS"
+                   },
+                   {
+                       "name":  "normal.flags_has_no_SECURE",
+                       "status":  "PASS",
+                       "detail":  "fl=KEEP_SCREEN_ON LAYOUT_IN_SCREEN LAYOUT_INSET_DECOR SPLIT_TOUCH HARDWARE_ACCELERATED DRAWS_SYSTEM_BAR_BACKGROUNDS"
+                   },
+                   {
+                       "name":  "normal.surfaceflinger_isSecure",
+                       "status":  "PASS",
+                       "detail":  "isSecure=false"
+                   },
+                   {
+                       "name":  "secure.capture_shape",
+                       "status":  "PASS",
+                       "detail":  "kind=suppressed bytes=0 size=x meanLuma="
+                   },
+                   {
+                       "name":  "secure.resumed",
+                       "status":  "PASS",
+                       "detail":  "mResumedActivity: ActivityRecord{df6fee3 u0 com.bench.securefixture/.SecureActivity t29}"
+                   },
+                   {
+                       "name":  "secure.currentFocus",
+                       "status":  "PASS",
+                       "detail":  "mCurrentFocus=Window{abe1f6c u0 com.bench.securefixture/com.bench.securefixture.SecureActivity}"
+                   },
+                   {
+                       "name":  "secure.flags_line_found",
+                       "status":  "PASS",
+                       "detail":  "fl=KEEP_SCREEN_ON LAYOUT_IN_SCREEN SECURE LAYOUT_INSET_DECOR SPLIT_TOUCH HARDWARE_ACCELERATED DRAWS_SYSTEM_BAR_BACKGROUNDS"
+                   },
+                   {
+                       "name":  "secure.flags_has_SECURE",
+                       "status":  "PASS",
+                       "detail":  "fl=KEEP_SCREEN_ON LAYOUT_IN_SCREEN SECURE LAYOUT_INSET_DECOR SPLIT_TOUCH HARDWARE_ACCELERATED DRAWS_SYSTEM_BAR_BACKGROUNDS"
+                   },
+                   {
+                       "name":  "secure.surfaceflinger_isSecure",
+                       "status":  "PASS",
+                       "detail":  "isSecure=true"
+                   },
+                   {
+                       "name":  "normal.png_real_image",
+                       "status":  "PASS",
+                       "detail":  "bytes=23202 size=1080x1920 expected=1080x1920"
+                   },
+                   {
+                       "name":  "normal.png_colourful",
+                       "status":  "PASS",
+                       "detail":  "distinct=38 meanLuma=134.02 thresholds distinct\u003e=8 meanLuma\u003e=40"
+                   },
+                   {
+                       "name":  "secure.png_suppressed",
+                       "status":  "PASS",
+                       "detail":  "bytes=0 meanLuma= distinct= (empty capture or flat dark image allowed)"
+                   },
+                   {
+                       "name":  "normal_vs_secure_distinguishable",
+                       "status":  "PASS",
+                       "detail":  "normal(bytes=23202 meanLuma=134.02) secure(bytes=0 meanLuma=)"
+                   }
+               ]
+}
