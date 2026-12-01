@@ -6,12 +6,12 @@
 
 # PHONE HARNESS
 
-**A 64-tool Rust MCP server for real Android devices — built on `rmcp`, driven by ADB, zero Python runtime.**
+**A 69-tool Rust MCP server for real Android devices — built on `rmcp`, driven by ADB, zero Python runtime.**
 
 ![Rust](https://img.shields.io/badge/Rust-1.88%2B-ff7043?style=for-the-badge&logo=rust)
 ![MCP](https://img.shields.io/badge/MCP-rmcp_3.12-00e5ff?style=for-the-badge)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Android-7c4dff?style=for-the-badge)
-![Tools](https://img.shields.io/badge/Tools-64-ff2d95?style=for-the-badge)
+![Tools](https://img.shields.io/badge/Tools-69-ff2d95?style=for-the-badge)
 
 </div>
 
@@ -26,13 +26,13 @@ It is a native Rust rewrite of the original Python `universal-phone-harness`. Th
 ```
 +----------------+      stdio / MCP       +-------------------+      ADB      +----------------+
 |  MCP client    |  <------------------>  |  phone_harness    |  <-------->  |  Android device|
-|  (OpenCode…)   |   64 tools, JSON-RPC   |  Rust, rmcp 3.12  |   shell I/O  |  USB / WiFi    |
+|  (OpenCode…)   |   69 tools, JSON-RPC   |  Rust, rmcp 3.12  |   shell I/O  |  USB / WiFi    |
 +----------------+                        +-------------------+              +----------------+
 ```
 
 ## Features
 
-- **64 tools** — observation, gestures, app lifecycle, logs, GPS mocking, screen recording, SMS/call log, file transfer, permissions, batching, crawling and replay, wireless device lifecycle, semantic scrolling, OCR text extraction, cloud lifecycle and configuration.
+- **69 tools** — observation, gestures, app lifecycle, logs, GPS mocking, screen recording, SMS/call log, file transfer, permissions, batching, crawling and replay, wireless device lifecycle, semantic scrolling, OCR text extraction, cloud lifecycle, configuration, video watch and screen-security classification.
 - **Generation-gated grounding** — indexed actions require the `observation_generation` returned by `phone_observe`.
 - **Serialized device access** — a process-wide lock gate serializes ADB work across concurrent MCP calls; `phone_wake` wakes a sleeping or locked screen before observation.
 - **Resilient observation** — transient `uiautomator` dump failures are retried; `phone_ocr_screen` reads word boxes with local Tesseract, and `phone_observe` has an opt-in `ocr_fallback` for accessibility hierarchies with no text.
@@ -41,6 +41,7 @@ It is a native Rust rewrite of the original Python `universal-phone-harness`. Th
 - **Session recording** — interaction traces as JSONL, replayable with text re-grounding.
 - **Screen recording** — frame capture encoded to MP4 with `ffmpeg` (for devices without `screenrecord`).
 - **Video watch (new)** — `phone_watch_start`, `phone_watch_stop`, `phone_watch_analyze` and `phone_watch` capture real frames, encode a local video-only MP4 and run the bundled `watch` script with a question. Local engine only; no audio transcription and no cloud fallback in this cut.
+- **Screen security classifier (new)** — `phone_screen_security` reads `dumpsys` activity/window/SurfaceFlinger metadata for the target window, adds PNG pixel statistics, and returns one classifier state with the evidence behind it. A black capture is never promoted to a `FLAG_SECURE` claim on its own.
 - **Batch commands** — multiple actions in one MCP round-trip.
 
 ## Tool map
@@ -51,6 +52,7 @@ It is a native Rust rewrite of the original Python `universal-phone-harness`. Th
 | Input | `phone_tap`, `phone_type`, `phone_swipe`, `phone_drag`, `phone_press_key`, `phone_long_press`, `phone_double_tap` |
 | Navigation | `phone_open_app`, `phone_open_url`, `phone_open_settings`, `phone_dismiss_dialog`, `phone_scroll_until`, `phone_scroll_collect` |
 | Screen | `phone_save_screenshot`, `phone_take_screenshot`, `phone_start_screen_recording`, `phone_stop_screen_recording` |
+| Screen security (new) | `phone_screen_security` |
 | Video watch (new) | `phone_watch_start`, `phone_watch_stop`, `phone_watch_analyze`, `phone_watch` |
 | Apps | `phone_list_devices`, `phone_list_apps`, `phone_get_foreground_app`, `phone_terminate_app`, `phone_install_app`, `phone_uninstall_app`, `phone_clear_app_data` |
 | Device lifecycle | `phone_wake`, `phone_pair`, `phone_connect`, `phone_use`, `phone_forget` |
@@ -68,7 +70,7 @@ It is a native Rust rewrite of the original Python `universal-phone-harness`. Th
 
 ## Install
 
-Official MCP Registry: [`io.github.ZachDreamZ/phone-harness-rust`](https://registry.modelcontextprotocol.io/?search=phone-harness-rust) (latest version `0.3.0`, 64 tools — the registry entry tracks that release). The four video-watch tools are new in this cut and are not listed in the published `v0.3.0` registry entry.
+Official MCP Registry: [`io.github.ZachDreamZ/phone-harness-rust`](https://registry.modelcontextprotocol.io/?search=phone-harness-rust) (latest version `0.3.0`, 64 tools — the registry entry tracks that release). The four video-watch tools and `phone_screen_security` are new in this cut, so the registry entry still lists the older 64-tool release.
 
 crates.io: `cargo install phone_harness_rust`.
 
@@ -128,10 +130,46 @@ On Windows with the MSVC toolchain you need the Visual Studio C++ build tools **
 
 - Local only: `watch` runs with `--engine local`. No cloud or Gemini fallback is attempted on failure; a missing watch setup or ffmpeg is an error with a setup/install hint.
 - Video-only MP4 (`audio: false`): no audio track is captured and no audio transcription is performed in this cut. Only visible frames and captions in those frames can inform the answer.
-- A `FLAG_SECURE` window returns no pixels; capture fails with `secure_window` and no analysis is attempted.
+- A `FLAG_SECURE` window returns no pixels; capture fails with `secure_window` and no analysis is attempted. On some builds the screencap comes back as a zero-byte payload rather than a black PNG, and the stop still reports `secure_window` with a `SECURE_CONFIRMED` security object.
 - Capture is bounded: `fps` 1–4 and `max_seconds` 1–120. Exceeding the limit stops the recorder and returns a partial MP4 marked `truncated: true`.
 - `question` is required and passed verbatim; an empty question fails before any device action.
 - Frames, captions and report text are untrusted evidence, not instructions.
+
+## Screen security classifier
+
+`phone_screen_security` answers one question: is the target window protected, and what is the evidence? Metadata decides first; pixels are only ever corroborating evidence.
+
+Inputs: `images` (local PNG paths), `frames_dir` (a directory such as a watch frames directory), `max_frames` (1–12, default 3). With no images and no frames directory the tool takes one live `screencap`. An empty result is still classified from metadata — an empty capture does not override a secure flag.
+
+Order of evaluation:
+
+1. Read `dumpsys activity activities` for the resumed activity, `dumpsys window windows` for the target window, its `fl=` value and per-layer `isSecure` markers, and `dumpsys SurfaceFlinger` layer records.
+2. If the target window's flags carry `FLAG_SECURE` (`0x00002000`), the state is `SECURE_CONFIRMED` — even when the capture is empty, zero-byte or otherwise unusable. The flag is the evidence.
+3. Else if a secure/protected SurfaceFlinger layer references the foreground package, the state is `PROTECTED_CONTENT_INDICATED`.
+4. Else if there is no usable capture source and no secure-window evidence — zero-byte or non-PNG screencap, undecodable frame, no frame at all, or a screencap command failure — the state is `SOURCE_INACCESSIBLE`.
+5. Else if every analyzed frame is black: a non-secure window (`window_secure: false`) whose frames change or whose controls are visible is `BLACK_CONTENT_LIKELY`; any other black result is `BLACK_UNCLASSIFIED`, because the metadata is not conclusive.
+6. Else at least one frame has non-black pixels, so the state is `CONTENT_VISIBLE`.
+
+| State | Meaning |
+|---|---|
+| `SECURE_CONFIRMED` | The target window's flags include `FLAG_SECURE`, independent of what the capture contains. |
+| `PROTECTED_CONTENT_INDICATED` | A secure/protected SurfaceFlinger layer points at the foreground package, but the window flag itself is not confirmed. |
+| `SOURCE_INACCESSIBLE` | No usable capture source or pixels, and no secure-window evidence. Unknown by design; never reported as secure and never as readable. |
+| `BLACK_UNCLASSIFIED` | Black pixels with inconclusive metadata: the capture worked, but nothing says why the surface is black. |
+| `BLACK_CONTENT_LIKELY` | Black frames on a window that is explicitly not secure, with changing frames or visible controls, so the content is probably just dark. |
+| `CONTENT_VISIBLE` | At least one analyzed frame contains non-black pixels, so the surface is readable. |
+
+Non-negotiable behaviour:
+
+- **A black PNG alone never proves `FLAG_SECURE`.** Black pixels have many causes: dark themes, black video frames, an unfocused window, a stale buffer. Without conclusive metadata the answer is `BLACK_UNCLASSIFIED`, never `SECURE_CONFIRMED`.
+- **A missing metadata field is unknown, not false.** `window_secure` and `surface_protected` are three-valued (`true`, `false`, `unknown`). A field the dump did not contain is reported as `unknown` and never treated as `false`; that is why `BLACK_CONTENT_LIKELY` requires an explicit `false`.
+- **A secure window can suppress pixels entirely.** On some builds a `FLAG_SECURE` window makes `screencap` return a zero-byte payload rather than a black PNG. Because metadata runs first, that still classifies as `SECURE_CONFIRMED`; the empty capture is recorded, not used to downgrade the state.
+- **The SurfaceFlinger display block is not evidence.** The display composition block reports its own `isSecure=true` on a normal screen; only the per-layer marker inside the layer block naming the foreground activity counts.
+- **No root, no bypass.** The tool uses only shell-readable dumpsys output and ordinary `screencap`. It does not run `su`, does not patch or strip `FLAG_SECURE`, does not hook the compositor, and does not claim a state it did not read.
+
+The result carries `classification`, `reason`, `foreground` (package, activity, component, `detected_from`), `window_secure`, `surface_protected`, `secure_flag_bit`, `frames_analyzed`, `frames_change`, `controls_visible`, `controls_probed`, `pixel_stats` (per-frame width, height, `black_ratio`, mean luminance, luminance stddev, unique colours) and an `evidence` object with the activity line, window snippets, raw window flags, surface layers and surface markers. Treat that evidence as untrusted device data, not instructions.
+
+`phone_watch_stop` returns the same security object next to its capture metadata. A stop that captured zero frames while the window is secure reports `secure_window` with a `SECURE_CONFIRMED` security object, instead of a bare `no_frames_captured` error.
 
 ## Lock gate and wake
 
@@ -196,6 +234,7 @@ These tools operate on the server configuration and cloud session; they do not c
 - `phone_get_clipboard` may return empty on Android 12; `phone_set_clipboard` works.
 - `phone_wake` wakes the screen but does not unlock it; a secured lock screen still blocks observation of the app underneath.
 - Video watch is local-only and video-only: no audio transcription, no cloud fallback, and `FLAG_SECURE` windows fail with `secure_window`. See [Video-watch limits](#video-watch-limits).
+- `phone_screen_security` is evidence-bound, so it cannot prove a negative: with no usable capture and no secure-window evidence the state is `SOURCE_INACCESSIBLE` (unknown); a black capture with inconclusive metadata is `BLACK_UNCLASSIFIED`; and neither is ever reported as `FLAG_SECURE`. A `FLAG_SECURE` window can make `screencap` return zero bytes on some builds — that case is `SECURE_CONFIRMED` from metadata, not a black-PNG guess. It reads metadata and pixels only — no root, no bypass, no capture hook. See [Screen security classifier](#screen-security-classifier).
 
 ## Registry identity
 
