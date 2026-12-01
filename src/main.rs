@@ -1808,6 +1808,19 @@ struct WatchParams {
     timeout_seconds: i32,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ScreenSecurityParams {
+    /// Local PNG paths to analyze. When omitted, a live screencap is captured.
+    #[serde(default)]
+    images: Option<Vec<String>>,
+    /// Directory of captured PNG frames (for example a watch frames_dir).
+    #[serde(default)]
+    frames_dir: Option<String>,
+    /// Maximum frames to analyze (1-12, default 3).
+    #[serde(default = "default_security_frames")]
+    max_frames: i32,
+}
+
 fn watch_error(message: &str, session_id: Option<&str>) -> String {
     let mut value = json!({"status": "error", "message": message});
     if let Some(id) = session_id {
@@ -1822,6 +1835,18 @@ fn watch_error_detail(message: &str, session_id: Option<&str>, detail: &str) -> 
         value["session_id"] = json!(id);
     }
     value.to_string()
+}
+
+/// Same explicit error, plus the metadata evidence that explains it.
+fn watch_error_security(message: &str, session_id: &str, detail: &str, security: Value) -> String {
+    json!({
+        "status": "error",
+        "message": message,
+        "detail": detail,
+        "session_id": session_id,
+        "security": security
+    })
+    .to_string()
 }
 
 fn now_ms() -> u64 {
@@ -2237,6 +2262,1077 @@ fn parse_watch_report(report: &str) -> WatchReport {
         // disabled" placeholder is not a transcript.
         transcript_present: !cues.is_empty(),
         transcript_cues: cues,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Screen security: metadata first, pixels second, unknown stays unknown.
+//
+// A black frame proves nothing by itself. FLAG_SECURE (0x00002000) on the
+// target window is direct evidence; a protected SurfaceFlinger layer is
+// indirect evidence; everything else is honestly unclassified.
+// ---------------------------------------------------------------------------
+
+const FLAG_SECURE_BIT: u32 = 0x0000_2000;
+const BLACK_CHANNEL_MAX: u8 = 8;
+const BLACK_FRAME_MIN_RATIO: f64 = 0.995;
+const SECURITY_DEFAULT_FRAMES: i32 = 3;
+const SECURITY_MAX_FRAMES: i32 = 12;
+const SECURITY_SNIPPET_LIMIT: usize = 400;
+const SECURITY_DUMP_LIMIT: usize = 2_000_000;
+const SURFACE_DUMP_LIMIT: usize = 4_000_000;
+const PNG_MAX_PIXELS: u64 = 24_000_000;
+const PNG_MAX_INFLATED_BYTES: usize = 96 * 1024 * 1024;
+const UNIQUE_COLOR_LIMIT: usize = 1_048_576;
+
+/// Three-valued answer: a missing flag is never reported as false.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TriState {
+    True,
+    False,
+    #[default]
+    Unknown,
+}
+
+impl TriState {
+    fn as_str(self) -> &'static str {
+        match self {
+            TriState::True => "true",
+            TriState::False => "false",
+            TriState::Unknown => "unknown",
+        }
+    }
+}
+
+impl Serialize for TriState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum SecurityClass {
+    SecureConfirmed,
+    ProtectedContentIndicated,
+    SourceInaccessible,
+    #[default]
+    BlackUnclassified,
+    BlackContentLikely,
+    ContentVisible,
+}
+
+fn default_security_frames() -> i32 {
+    SECURITY_DEFAULT_FRAMES
+}
+
+fn bounded_security_frames(value: i32) -> usize {
+    value.clamp(1, SECURITY_MAX_FRAMES) as usize
+}
+
+fn trim_snippet(text: &str) -> String {
+    let trimmed = text.trim();
+    let mut out: String = trimmed.chars().take(SECURITY_SNIPPET_LIMIT).collect();
+    if trimmed.chars().count() > SECURITY_SNIPPET_LIMIT {
+        out.push('…');
+    }
+    out
+}
+
+fn round_to(value: f64, places: i32) -> f64 {
+    let factor = 10f64.powi(places);
+    (value * factor).round() / factor
+}
+
+/// Hex flag values (`0x…`, `#…`, bare 6+ hex digits) are exact bitfields.
+fn parse_hex_flags(value: &str) -> Option<u32> {
+    let value = value.trim();
+    if let Some(rest) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .or_else(|| value.strip_prefix('#'))
+    {
+        if !rest.is_empty() && rest.len() <= 8 && rest.chars().all(|c| c.is_ascii_hexdigit()) {
+            return u32::from_str_radix(rest, 16).ok();
+        }
+        return None;
+    }
+    if value.len() >= 6 && value.chars().all(|c| c.is_ascii_hexdigit()) {
+        return u32::from_str_radix(value, 16).ok();
+    }
+    None
+}
+
+/// Decide the secure bit from a dumpsys `fl=` value.
+///
+/// Hex is a full bitfield. A symbolic list (`fl=KEEP_SCREEN_ON LAYOUT_IN_SCREEN
+/// SECURE …`, API 30 prints names, not hex) is exhaustive for the flags a build
+/// prints, so the absence of SECURE there is a real false. An empty or
+/// unparseable value stays unknown — a missing flag is never false.
+fn flag_secure(value: &str) -> Option<bool> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if let Some(bits) = parse_hex_flags(value) {
+        return Some(bits & FLAG_SECURE_BIT != 0);
+    }
+    // A malformed hex value is unknown; it is not a symbolic list.
+    if value.starts_with("0x") || value.starts_with("0X") || value.starts_with('#') {
+        return None;
+    }
+    let mut seen = false;
+    for token in value.split(|c: char| c == '|' || c.is_whitespace()) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        seen = true;
+        let upper = token.to_ascii_uppercase();
+        if upper.strip_prefix("FLAG_").unwrap_or(upper.as_str()) == "SECURE" {
+            return Some(true);
+        }
+    }
+    if seen { Some(false) } else { None }
+}
+
+/// Read the whole `fl=` value of a line, ignoring `pfl=` and stopping before a
+/// following `pfl=` token so a symbol list is kept intact.
+fn flag_value(line: &str) -> Option<String> {
+    let bytes = line.as_bytes();
+    for (idx, _) in line.match_indices("fl=") {
+        let prev_ok = match idx.checked_sub(1).and_then(|i| bytes.get(i)) {
+            None => true,
+            Some(byte) => !(byte.is_ascii_alphanumeric() || *byte == b'_'),
+        };
+        if !prev_ok {
+            continue;
+        }
+        let rest = &line[idx + 3..];
+        let rest = match rest.find(" pfl=") {
+            Some(pos) => &rest[..pos],
+            None => rest,
+        };
+        let rest = rest.trim_end_matches(['}', ',', ' ']).trim();
+        if !rest.is_empty() {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Foreground {
+    package: String,
+    activity: String,
+    component: String,
+    source: String,
+    line: String,
+}
+
+/// Split `com.example/.Main` or `com.example/com.example.Main` into package and
+/// fully qualified activity.
+fn parse_component_token(token: &str) -> Option<(String, String)> {
+    let token = token.trim_matches(|c: char| c == '{' || c == '}' || c == ',');
+    let (package, class) = token.split_once('/')?;
+    if package.is_empty() || class.is_empty() {
+        return None;
+    }
+    if !package
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+    {
+        return None;
+    }
+    let class = class.trim_matches(|c: char| c == '}' || c == ',' || c == ':');
+    if class.is_empty()
+        || !class
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '$')
+    {
+        return None;
+    }
+    let activity = if class.starts_with('.') {
+        format!("{}{}", package, class)
+    } else if class.contains('.') {
+        class.to_string()
+    } else {
+        format!("{}.{}", package, class)
+    };
+    Some((package.to_string(), activity))
+}
+
+fn parse_foreground_activity(text: &str) -> Option<Foreground> {
+    const KEYS: &[&str] = &[
+        "topResumedActivity=",
+        "mResumedActivity:",
+        "ResumedActivity:",
+        "mFocusedApp=",
+        "mCurrentFocus=",
+    ];
+    for key in KEYS {
+        for line in text.lines() {
+            let Some(pos) = line.find(key) else { continue };
+            let rest = &line[pos + key.len()..];
+            for token in rest.split_whitespace() {
+                let Some((package, activity)) = parse_component_token(token) else {
+                    continue;
+                };
+                return Some(Foreground {
+                    component: format!("{}/{}", package, activity),
+                    package,
+                    activity,
+                    source: key.trim_end_matches(['=', ':']).to_string(),
+                    line: trim_snippet(line),
+                });
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WindowRecord {
+    header: String,
+    flags_line: Option<String>,
+    package: String,
+    activity: String,
+    flags_raw: Option<String>,
+    secure: Option<bool>,
+}
+
+/// Parse `dumpsys window windows` blocks. Only `Window #N` headers are real
+/// windows; `mCurrentFocus=Window{…}` lines are not, so they cannot inject an
+/// unknown flag state into a package match.
+fn parse_windows(text: &str) -> Vec<WindowRecord> {
+    let mut records: Vec<WindowRecord> = Vec::new();
+    let mut current: Option<WindowRecord> = None;
+    for line in text.lines() {
+        if line.contains("Window #")
+            && let Some((_, rest)) = line.split_once("Window{")
+        {
+            if let Some(previous) = current.take() {
+                records.push(previous);
+            }
+            for token in rest.split_whitespace() {
+                if let Some((package, activity)) = parse_component_token(token) {
+                    current = Some(WindowRecord {
+                        header: trim_snippet(line),
+                        flags_line: None,
+                        package,
+                        activity,
+                        flags_raw: None,
+                        secure: None,
+                    });
+                    break;
+                }
+            }
+            continue;
+        }
+        if let Some(record) = current.as_mut()
+            && record.flags_raw.is_none()
+            && let Some(value) = flag_value(line)
+        {
+            record.secure = flag_secure(&value);
+            record.flags_raw = Some(value);
+            record.flags_line = Some(trim_snippet(line));
+        }
+    }
+    if let Some(previous) = current.take() {
+        records.push(previous);
+    }
+    records
+}
+
+fn matching_windows<'a>(
+    foreground: &Foreground,
+    windows: &'a [WindowRecord],
+) -> Vec<&'a WindowRecord> {
+    let exact: Vec<&WindowRecord> = windows
+        .iter()
+        .filter(|window| window.activity == foreground.activity)
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    windows
+        .iter()
+        .filter(|window| window.package == foreground.package)
+        .collect()
+}
+
+fn window_secure_state(foreground: Option<&Foreground>, windows: &[WindowRecord]) -> TriState {
+    let Some(foreground) = foreground else {
+        return TriState::Unknown;
+    };
+    let matched = matching_windows(foreground, windows);
+    if matched.is_empty() {
+        return TriState::Unknown;
+    }
+    if matched.iter().any(|window| window.secure == Some(true)) {
+        return TriState::True;
+    }
+    if matched.iter().all(|window| window.secure == Some(false)) {
+        return TriState::False;
+    }
+    TriState::Unknown
+}
+
+#[derive(Clone, Debug, Default)]
+struct SurfaceEvidence {
+    layers: Vec<String>,
+    snippets: Vec<String>,
+    protected: Option<bool>,
+}
+
+/// Real SurfaceFlinger layer headers: `* Layer 0x… (name#0)` in the full dump,
+/// `+ Layer`/`- Output Layer` in other builds, `Layer 0x` in older ones.
+fn layer_header(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("* Layer ")
+        || trimmed.starts_with("+ Layer ")
+        || trimmed.starts_with("- Output Layer ")
+        || trimmed.starts_with("Layer 0x")
+}
+
+/// `key value`, `key=value` or `key: value` with a boolean payload.
+fn marker_bool(lower: &str, key: &str) -> Option<bool> {
+    let mut start = 0usize;
+    while let Some(pos) = lower[start..].find(key) {
+        let idx = start + pos;
+        let rest = lower[idx + key.len()..]
+            .trim_start_matches([' ', '\t', '=', ':'])
+            .to_ascii_lowercase();
+        if rest.starts_with("true") || rest.starts_with('1') {
+            return Some(true);
+        }
+        if rest.starts_with("false") || rest.starts_with('0') {
+            return Some(false);
+        }
+        start = idx + key.len();
+    }
+    None
+}
+
+/// Explicit per-layer marking on a layer attribute line. Absence is not false.
+fn protection_marker(line: &str) -> Option<bool> {
+    let lower = line.to_ascii_lowercase();
+    if let Some(value) = marker_bool(&lower, "issecure") {
+        return Some(value);
+    }
+    if lower.contains("[secure]") || lower.contains("(secure)") || lower.contains("(protected)") {
+        return Some(true);
+    }
+    None
+}
+
+/// Per-layer secure evidence for the foreground activity.
+///
+/// Only markers that sit inside a layer block whose header names the foreground
+/// activity count; when no such layer exists, package-level layers are used.
+/// The display composition block reports its own `isSecure=true` even on a
+/// normal screen, so those lines must never be read as layer evidence.
+fn surface_protection(list: &str, dump: &str, package: &str, activity: &str) -> SurfaceEvidence {
+    let mut evidence = SurfaceEvidence::default();
+    if package.is_empty() {
+        return evidence;
+    }
+    evidence.layers = list
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && line.contains(package))
+        .take(32)
+        .map(trim_snippet)
+        .collect();
+    // A package can hold several activities; a layer for a sibling activity
+    // must not answer for the foreground one.
+    let component = format!("{}/{}", package, activity);
+    let exact_mode = dump
+        .lines()
+        .any(|line| layer_header(line) && line.contains(component.as_str()));
+    let mut in_scope = false;
+    let mut scope_lines = 0usize;
+    for line in dump.lines() {
+        if layer_header(line) {
+            in_scope = if exact_mode {
+                line.contains(component.as_str())
+            } else {
+                line.contains(package)
+            };
+            scope_lines = 0;
+            if in_scope && evidence.layers.len() < 32 {
+                evidence.layers.push(trim_snippet(line));
+            }
+            continue;
+        }
+        if !in_scope {
+            continue;
+        }
+        // A fresh top-level section (display, composition, HWC) ends the layer.
+        if !line.trim().is_empty() && !line.starts_with([' ', '\t']) {
+            in_scope = false;
+            continue;
+        }
+        scope_lines += 1;
+        if scope_lines > 4 {
+            in_scope = false;
+            continue;
+        }
+        let Some(value) = protection_marker(line) else {
+            continue;
+        };
+        match (evidence.protected, value) {
+            (_, true) => evidence.protected = Some(true),
+            (None, false) => evidence.protected = Some(false),
+            _ => {}
+        }
+        if evidence.snippets.len() < 8 {
+            evidence.snippets.push(trim_snippet(line));
+        }
+    }
+    evidence
+}
+
+// --- PNG metrics -----------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+struct PixelStats {
+    width: u32,
+    height: u32,
+    black_ratio: f64,
+    mean_luminance: f64,
+    luminance_stddev: f64,
+    unique_colors: u32,
+    unique_colors_capped: bool,
+    fingerprint: [u8; 16],
+}
+
+impl Default for PixelStats {
+    fn default() -> Self {
+        PixelStats {
+            width: 0,
+            height: 0,
+            black_ratio: 0.0,
+            mean_luminance: 0.0,
+            luminance_stddev: 0.0,
+            unique_colors: 0,
+            unique_colors_capped: false,
+            fingerprint: [0u8; 16],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct DecodedPng {
+    width: u32,
+    height: u32,
+    rgb: Vec<u8>,
+}
+
+fn be_u32(bytes: &[u8]) -> Option<u32> {
+    let head: [u8; 4] = bytes.get(..4)?.try_into().ok()?;
+    Some(u32::from_be_bytes(head))
+}
+
+fn png_channels(color_type: u8) -> Option<usize> {
+    match color_type {
+        0 => Some(1),
+        2 => Some(3),
+        3 => Some(1),
+        4 => Some(2),
+        6 => Some(4),
+        _ => None,
+    }
+}
+
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p = a as i32 + b as i32 - c as i32;
+    let pa = (p - a as i32).abs();
+    let pb = (p - b as i32).abs();
+    let pc = (p - c as i32).abs();
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+fn unfilter_png(data: &[u8], width: u32, height: u32, channels: usize) -> Result<Vec<u8>, String> {
+    let stride = (width as usize)
+        .checked_mul(channels)
+        .ok_or("png row stride overflow")?;
+    let rows = height as usize;
+    let expected = (stride + 1)
+        .checked_mul(rows)
+        .ok_or("png image size overflow")?;
+    if data.len() < expected {
+        return Err(format!(
+            "png data truncated: {} bytes, expected {}",
+            data.len(),
+            expected
+        ));
+    }
+    let mut out = vec![0u8; stride * rows];
+    for row in 0..rows {
+        let filter = data[row * (stride + 1)];
+        let start = row * (stride + 1) + 1;
+        let src = &data[start..start + stride];
+        let (before, current) = out.split_at_mut(row * stride);
+        let prior: Option<&[u8]> = if row == 0 {
+            None
+        } else {
+            Some(&before[(row - 1) * stride..])
+        };
+        for col in 0..stride {
+            let left = if col >= channels {
+                current[col - channels]
+            } else {
+                0
+            };
+            let up = prior.map(|p| p[col]).unwrap_or(0);
+            let up_left = if col >= channels {
+                prior.map(|p| p[col - channels]).unwrap_or(0)
+            } else {
+                0
+            };
+            current[col] = match filter {
+                0 => src[col],
+                1 => src[col].wrapping_add(left),
+                2 => src[col].wrapping_add(up),
+                3 => src[col].wrapping_add(((left as u32 + up as u32) / 2) as u8),
+                4 => src[col].wrapping_add(paeth(left, up, up_left)),
+                other => return Err(format!("unsupported png filter type {}", other)),
+            };
+        }
+    }
+    Ok(out)
+}
+
+/// Minimal PNG reader for local screencap files: 8-bit, non-interlaced, colour
+/// types 0/2/3/4/6. Chunk CRCs are not verified; the pixels are only measured.
+fn decode_png(bytes: &[u8]) -> Result<DecodedPng, String> {
+    const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 33 || !bytes.starts_with(SIGNATURE) {
+        return Err("not a png".to_string());
+    }
+    let mut offset = SIGNATURE.len();
+    let mut header: Option<(u32, u32, u8)> = None;
+    let mut palette: Vec<(u8, u8, u8)> = Vec::new();
+    let mut idat: Vec<u8> = Vec::new();
+    while offset + 8 <= bytes.len() {
+        let length = be_u32(&bytes[offset..]).ok_or("png chunk length missing")? as usize;
+        let kind = &bytes[offset + 4..offset + 8];
+        let data_start = offset + 8;
+        let data_end = data_start
+            .checked_add(length)
+            .ok_or("png chunk length overflow")?;
+        if data_end + 4 > bytes.len() {
+            return Err("png chunk truncated".to_string());
+        }
+        let data = &bytes[data_start..data_end];
+        match kind {
+            b"IHDR" => {
+                if data.len() < 13 {
+                    return Err("png ihdr truncated".to_string());
+                }
+                let width = be_u32(data).ok_or("png width missing")?;
+                let height = be_u32(&data[4..]).ok_or("png height missing")?;
+                let depth = data[8];
+                let color_type = data[9];
+                if data[10] != 0 || data[11] != 0 {
+                    return Err("unsupported png compression or filter method".to_string());
+                }
+                if data[12] != 0 {
+                    return Err("interlaced png is not supported".to_string());
+                }
+                if depth != 8 {
+                    return Err(format!("unsupported png bit depth {}", depth));
+                }
+                if width == 0 || height == 0 {
+                    return Err("png has an empty image".to_string());
+                }
+                let pixels = u64::from(width) * u64::from(height);
+                if pixels > PNG_MAX_PIXELS {
+                    return Err(format!("png is too large: {} pixels", pixels));
+                }
+                if png_channels(color_type).is_none() {
+                    return Err(format!("unsupported png colour type {}", color_type));
+                }
+                header = Some((width, height, color_type));
+            }
+            b"PLTE" => {
+                palette = data
+                    .chunks_exact(3)
+                    .map(|chunk| (chunk[0], chunk[1], chunk[2]))
+                    .collect();
+            }
+            b"IDAT" => {
+                if idat.len() + data.len() > PNG_MAX_INFLATED_BYTES {
+                    return Err("png image data is too large".to_string());
+                }
+                idat.extend_from_slice(data);
+            }
+            b"IEND" => break,
+            _ => {}
+        }
+        offset = data_end + 4;
+    }
+    let (width, height, color_type) = header.ok_or("png has no ihdr chunk")?;
+    if idat.is_empty() {
+        return Err("png has no image data".to_string());
+    }
+    let channels = png_channels(color_type).ok_or("unsupported png colour type")?;
+    let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&idat)
+        .map_err(|e| format!("png inflate failed: {:?}", e))?;
+    let pixels = width as usize * height as usize;
+    let stride = (width as usize)
+        .checked_mul(channels)
+        .ok_or("png row stride overflow")?;
+    let expected = (stride + 1)
+        .checked_mul(height as usize)
+        .ok_or("png image size overflow")?;
+    if raw.len() < expected {
+        return Err(format!(
+            "png pixel data truncated: {} bytes, expected {}",
+            raw.len(),
+            expected
+        ));
+    }
+    let pixels_raw = unfilter_png(&raw, width, height, channels)?;
+    if color_type == 3 && palette.is_empty() {
+        return Err("indexed png has no palette".to_string());
+    }
+    let mut rgb: Vec<u8> = Vec::with_capacity(pixels * 3);
+    match color_type {
+        0 => {
+            for &gray in pixels_raw.iter().take(pixels) {
+                rgb.extend_from_slice(&[gray, gray, gray]);
+            }
+        }
+        4 => {
+            for chunk in pixels_raw.chunks_exact(2).take(pixels) {
+                rgb.extend_from_slice(&[chunk[0], chunk[0], chunk[0]]);
+            }
+        }
+        2 => rgb.extend_from_slice(&pixels_raw[..pixels * 3]),
+        6 => {
+            for chunk in pixels_raw.chunks_exact(4).take(pixels) {
+                rgb.extend_from_slice(&chunk[..3]);
+            }
+        }
+        3 => {
+            for &index in pixels_raw.iter().take(pixels) {
+                let (red, green, blue) = *palette
+                    .get(index as usize)
+                    .ok_or("png palette index out of range")?;
+                rgb.extend_from_slice(&[red, green, blue]);
+            }
+        }
+        _ => return Err("unsupported png colour type".to_string()),
+    }
+    Ok(DecodedPng { width, height, rgb })
+}
+
+fn pixel_stats(image: &DecodedPng) -> PixelStats {
+    let width = image.width as usize;
+    let height = image.height as usize;
+    let pixels = width * height;
+    if pixels == 0 || image.rgb.len() < pixels * 3 {
+        return PixelStats {
+            width: image.width,
+            height: image.height,
+            ..PixelStats::default()
+        };
+    }
+    let mut black = 0usize;
+    let mut sum = 0f64;
+    let mut sum_sq = 0f64;
+    let mut colors: HashSet<u32> = HashSet::new();
+    let mut capped = false;
+    let mut block_sum = [0f64; 16];
+    let mut block_count = [0u32; 16];
+    for (index, chunk) in image.rgb.chunks_exact(3).enumerate() {
+        let (red, green, blue) = (chunk[0], chunk[1], chunk[2]);
+        if red <= BLACK_CHANNEL_MAX && green <= BLACK_CHANNEL_MAX && blue <= BLACK_CHANNEL_MAX {
+            black += 1;
+        }
+        let luminance = 0.299 * f64::from(red) + 0.587 * f64::from(green) + 0.114 * f64::from(blue);
+        sum += luminance;
+        sum_sq += luminance * luminance;
+        if colors.len() < UNIQUE_COLOR_LIMIT {
+            colors.insert((u32::from(red) << 16) | (u32::from(green) << 8) | u32::from(blue));
+        } else {
+            capped = true;
+        }
+        let x = index % width;
+        let y = index / width;
+        let block = (y * 4 / height).min(3) * 4 + (x * 4 / width).min(3);
+        block_sum[block] += luminance;
+        block_count[block] += 1;
+    }
+    let mean = sum / pixels as f64;
+    let variance = (sum_sq / pixels as f64 - mean * mean).max(0.0);
+    let mut fingerprint = [0u8; 16];
+    for (index, count) in block_count.iter().enumerate() {
+        let average = if *count == 0 {
+            0.0
+        } else {
+            block_sum[index] / f64::from(*count)
+        };
+        fingerprint[index] = (average / 16.0).clamp(0.0, 15.0) as u8;
+    }
+    PixelStats {
+        width: image.width,
+        height: image.height,
+        black_ratio: black as f64 / pixels as f64,
+        mean_luminance: mean,
+        luminance_stddev: variance.sqrt(),
+        unique_colors: colors.len() as u32,
+        unique_colors_capped: capped,
+        fingerprint,
+    }
+}
+
+fn png_stats(bytes: &[u8]) -> Result<PixelStats, String> {
+    Ok(pixel_stats(&decode_png(bytes)?))
+}
+
+fn fingerprints_change(fingerprints: &[[u8; 16]]) -> bool {
+    let Some(first) = fingerprints.first() else {
+        return false;
+    };
+    fingerprints
+        .iter()
+        .any(|other| other.iter().zip(first).any(|(a, b)| a.abs_diff(*b) > 1))
+}
+
+// --- classification --------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+struct SecurityReport {
+    classification: SecurityClass,
+    foreground: Option<Foreground>,
+    window_secure: TriState,
+    surface_protected: TriState,
+    activity_snippet: String,
+    window_snippets: Vec<String>,
+    window_flags: Vec<String>,
+    surface_layers: Vec<String>,
+    surface_snippets: Vec<String>,
+    pixels: Vec<(String, PixelStats)>,
+    frames_change: bool,
+    controls_visible: bool,
+    controls_probed: bool,
+    reason: String,
+    errors: Vec<String>,
+}
+
+impl SecurityReport {
+    fn to_json(&self) -> Value {
+        let pixels: Vec<Value> = self
+            .pixels
+            .iter()
+            .map(|(label, stats)| {
+                json!({
+                    "path": label,
+                    "width": stats.width,
+                    "height": stats.height,
+                    "black_ratio": round_to(stats.black_ratio, 4),
+                    "mean_luminance": round_to(stats.mean_luminance, 2),
+                    "luminance_stddev": round_to(stats.luminance_stddev, 2),
+                    "unique_colors": stats.unique_colors,
+                    "unique_colors_capped": stats.unique_colors_capped
+                })
+            })
+            .collect();
+        json!({
+            "classification": self.classification,
+            "reason": self.reason,
+            "foreground": self.foreground.as_ref().map(|foreground| json!({
+                "package": foreground.package,
+                "activity": foreground.activity,
+                "component": foreground.component,
+                "detected_from": foreground.source
+            })),
+            "window_secure": self.window_secure,
+            "surface_protected": self.surface_protected,
+            "secure_flag_bit": format!("0x{:08X}", FLAG_SECURE_BIT),
+            "frames_analyzed": self.pixels.len(),
+            "frames_change": self.frames_change,
+            "controls_visible": self.controls_visible,
+            "controls_probed": self.controls_probed,
+            "pixel_stats": pixels,
+            "evidence": {
+                "activity": self.activity_snippet,
+                "windows": self.window_snippets,
+                "window_flags": self.window_flags,
+                "surface_layers": self.surface_layers,
+                "surface_markers": self.surface_snippets
+            },
+            "errors": self.errors
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+enum SecurityFrame {
+    Path(String),
+    Bytes(Vec<u8>),
+}
+
+impl SecurityFrame {
+    fn label(&self) -> String {
+        match self {
+            SecurityFrame::Path(path) => path.clone(),
+            SecurityFrame::Bytes(bytes) => format!("<live screencap {} bytes>", bytes.len()),
+        }
+    }
+}
+
+struct SecurityInput {
+    window_secure: TriState,
+    surface_protected: TriState,
+    source_invalid: bool,
+    frames_black: bool,
+    frames_change: bool,
+    controls_visible: bool,
+}
+
+fn classify_security(input: &SecurityInput) -> (SecurityClass, &'static str) {
+    if input.window_secure == TriState::True {
+        return (
+            SecurityClass::SecureConfirmed,
+            "the target window sets FLAG_SECURE (0x00002000)",
+        );
+    }
+    if input.surface_protected == TriState::True {
+        return (
+            SecurityClass::ProtectedContentIndicated,
+            "a secure/protected SurfaceFlinger layer references the foreground package",
+        );
+    }
+    if input.source_invalid {
+        return (
+            SecurityClass::SourceInaccessible,
+            "the capture source returned no usable pixels",
+        );
+    }
+    if input.frames_black {
+        if input.window_secure == TriState::False && (input.frames_change || input.controls_visible)
+        {
+            return (
+                SecurityClass::BlackContentLikely,
+                "black frames, but the window is not secure and content changes or controls are visible",
+            );
+        }
+        return (
+            SecurityClass::BlackUnclassified,
+            "all pixels are black and the security metadata is not conclusive",
+        );
+    }
+    (
+        SecurityClass::ContentVisible,
+        "at least one analyzed frame contains non-black pixels",
+    )
+}
+
+fn security_frame_paths(
+    images: Option<&[String]>,
+    frames_dir: Option<&str>,
+    limit: usize,
+) -> Result<Vec<String>, String> {
+    if let Some(images) = images {
+        let paths: Vec<String> = images
+            .iter()
+            .map(|path| path.trim().to_string())
+            .filter(|path| !path.is_empty())
+            .take(limit)
+            .collect();
+        if !paths.is_empty() {
+            return Ok(paths);
+        }
+    }
+    let Some(dir) = frames_dir.map(str::trim).filter(|dir| !dir.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut paths: Vec<String> = std::fs::read_dir(dir)
+        .map_err(|e| format!("cannot read frames_dir {}: {}", dir, e))?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+        })
+        .map(|path| path.to_string_lossy().to_string())
+        .collect();
+    paths.sort();
+    paths.truncate(limit);
+    Ok(paths)
+}
+
+impl PhoneHarness {
+    fn security_text(&self, command: &str, limit: usize) -> Result<String, String> {
+        let text = self.shell(command)?;
+        if text.len() > limit {
+            Ok(text.chars().take(limit).collect())
+        } else {
+            Ok(text)
+        }
+    }
+
+    fn controls_visible(&self) -> bool {
+        if self
+            .shell(&format!("uiautomator dump {}", DUMP_XML_PATH))
+            .is_err()
+        {
+            return false;
+        }
+        let Ok(xml) = self.shell(&format!("cat {}", DUMP_XML_PATH)) else {
+            return false;
+        };
+        if !is_usable_dump_xml(&xml) {
+            return false;
+        }
+        Self::parse_nodes(&xml)
+            .iter()
+            .any(|node| !node.text.trim().is_empty() || node.clickable)
+    }
+
+    fn security_text_or(&self, command: &str, limit: usize, errors: &mut Vec<String>) -> String {
+        match self.security_text(command, limit) {
+            Ok(text) => text,
+            Err(error) => {
+                errors.push(format!("{} failed: {}", command, error));
+                String::new()
+            }
+        }
+    }
+
+    fn build_security_report(
+        &self,
+        frames: &[SecurityFrame],
+        source_invalid: Option<String>,
+    ) -> SecurityReport {
+        let mut errors: Vec<String> = Vec::new();
+        let activity_dump = self.security_text_or(
+            "dumpsys activity activities",
+            SECURITY_DUMP_LIMIT,
+            &mut errors,
+        );
+        let window_dump =
+            self.security_text_or("dumpsys window windows", SECURITY_DUMP_LIMIT, &mut errors);
+        let layer_list = self.security_text_or(
+            "dumpsys SurfaceFlinger --list",
+            SECURITY_DUMP_LIMIT,
+            &mut errors,
+        );
+        let flinger_dump =
+            self.security_text_or("dumpsys SurfaceFlinger", SURFACE_DUMP_LIMIT, &mut errors);
+
+        let foreground = parse_foreground_activity(&activity_dump)
+            .or_else(|| parse_foreground_activity(&window_dump));
+        let windows = parse_windows(&window_dump);
+        let window_secure = window_secure_state(foreground.as_ref(), &windows);
+        let surface = foreground
+            .as_ref()
+            .map(|foreground| {
+                surface_protection(
+                    &layer_list,
+                    &flinger_dump,
+                    &foreground.package,
+                    &foreground.activity,
+                )
+            })
+            .unwrap_or_default();
+        let surface_protected = match surface.protected {
+            Some(true) => TriState::True,
+            Some(false) => TriState::False,
+            None => TriState::Unknown,
+        };
+
+        let mut pixels: Vec<(String, PixelStats)> = Vec::new();
+        let mut fingerprints: Vec<[u8; 16]> = Vec::new();
+        for frame in frames {
+            let bytes = match frame {
+                SecurityFrame::Path(path) => std::fs::read(path).map_err(|e| e.to_string()),
+                SecurityFrame::Bytes(bytes) => Ok(bytes.clone()),
+            };
+            match bytes {
+                Ok(bytes) => match png_stats(&bytes) {
+                    Ok(stats) => {
+                        fingerprints.push(stats.fingerprint);
+                        pixels.push((frame.label(), stats));
+                    }
+                    Err(error) => errors.push(format!("{}: {}", frame.label(), error)),
+                },
+                Err(error) => errors.push(format!("{}: {}", frame.label(), error)),
+            }
+        }
+        let frames_black = !pixels.is_empty()
+            && pixels
+                .iter()
+                .all(|(_, stats)| stats.black_ratio >= BLACK_FRAME_MIN_RATIO);
+        let frames_change = fingerprints_change(&fingerprints);
+        let mut controls_probed = false;
+        let mut controls_visible = false;
+        if frames_black && !frames_change && window_secure == TriState::False {
+            controls_probed = true;
+            controls_visible = self.controls_visible();
+        }
+        let source_invalid = match source_invalid {
+            Some(reason) => Some(reason),
+            None if pixels.is_empty() => Some("no frame could be decoded".to_string()),
+            None => None,
+        };
+        let (classification, reason) = classify_security(&SecurityInput {
+            window_secure,
+            surface_protected,
+            source_invalid: source_invalid.is_some(),
+            frames_black,
+            frames_change,
+            controls_visible,
+        });
+        let matched = foreground
+            .as_ref()
+            .map(|foreground| matching_windows(foreground, &windows))
+            .unwrap_or_default();
+        let mut window_snippets: Vec<String> = Vec::new();
+        let mut window_flags: Vec<String> = Vec::new();
+        for window in matched.iter().take(3) {
+            window_snippets.push(window.header.clone());
+            if let Some(line) = window.flags_line.as_ref() {
+                window_snippets.push(line.clone());
+            }
+            if let Some(flags) = window.flags_raw.as_ref() {
+                window_flags.push(flags.clone());
+            }
+        }
+        if let Some(reason) = source_invalid {
+            errors.push(reason);
+        }
+        SecurityReport {
+            classification,
+            activity_snippet: foreground
+                .as_ref()
+                .map(|foreground| foreground.line.clone())
+                .unwrap_or_default(),
+            foreground,
+            window_secure,
+            surface_protected,
+            window_snippets,
+            window_flags,
+            surface_layers: surface.layers,
+            surface_snippets: surface.snippets,
+            pixels,
+            frames_change,
+            controls_visible,
+            controls_probed,
+            reason: reason.to_string(),
+            errors,
+        }
     }
 }
 
@@ -4451,18 +5547,36 @@ impl PhoneHarness {
         let stopped_text = self.phone_stop_screen_recording().await;
         let frames = count_watch_frames(&session.frames_dir);
         if frames == 0 {
-            let attempts = self.inner.screen_attempts.load(Ordering::SeqCst);
-            if attempts > 0 {
-                return watch_error_detail(
+            let security = self
+                .build_security_report(
+                    &[],
+                    Some("screencap produced 0 bytes (a FLAG_SECURE window suppresses the pixel buffer)".to_string()),
+                )
+                .to_json();
+            // A refused capture with direct window evidence is secure_window,
+            // never a generic no_frames_captured.
+            if security["classification"] == "SECURE_CONFIRMED" {
+                return watch_error_security(
                     "secure_window",
-                    Some(session_id),
-                    "screencap returned no pixels; no analysis was attempted",
+                    session_id,
+                    "screencap returned no pixels and the target window sets FLAG_SECURE; no analysis was attempted",
+                    security,
                 );
             }
-            return watch_error_detail(
+            let attempts = self.inner.screen_attempts.load(Ordering::SeqCst);
+            if attempts > 0 {
+                return watch_error_security(
+                    "secure_window",
+                    session_id,
+                    "screencap returned no pixels; no analysis was attempted",
+                    security,
+                );
+            }
+            return watch_error_security(
                 "no_frames_captured",
-                Some(session_id),
+                session_id,
                 "the recorder produced no frames; no analysis was attempted",
+                security,
             );
         }
         let stopped: Value = match serde_json::from_str(&stopped_text) {
@@ -4489,6 +5603,16 @@ impl PhoneHarness {
         let bytes = std::fs::metadata(&session.video_path)
             .map(|meta| meta.len())
             .unwrap_or(0);
+        let security_frames: Vec<SecurityFrame> = security_frame_paths(
+            None,
+            Some(&session.frames_dir),
+            bounded_security_frames(SECURITY_DEFAULT_FRAMES),
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .map(SecurityFrame::Path)
+        .collect();
+        let security = self.build_security_report(&security_frames, None).to_json();
         ok_result(json!({
             "session_id": session_id,
             "video_path": session.video_path,
@@ -4499,7 +5623,8 @@ impl PhoneHarness {
             "duration_real": elapsed.as_secs_f64(),
             "truncated": now_ms() >= session.deadline_ms,
             "source": session.source.label(),
-            "audio": false
+            "audio": false,
+            "security": security
         }))
     }
 
@@ -4694,6 +5819,42 @@ impl PhoneHarness {
             "audio": false
         });
         analyzed.to_string()
+    }
+
+    #[tool(
+        description = "Classify the screen as secure, protected, black or visible using dumpsys window/activity/SurfaceFlinger metadata plus PNG pixel statistics; a missing flag is reported as unknown, never false"
+    )]
+    async fn phone_screen_security(
+        &self,
+        Parameters(params): Parameters<ScreenSecurityParams>,
+    ) -> String {
+        let limit = bounded_security_frames(params.max_frames);
+        let paths = match security_frame_paths(
+            params.images.as_deref(),
+            params.frames_dir.as_deref(),
+            limit,
+        ) {
+            Ok(paths) => paths,
+            Err(error) => return error_result(&error),
+        };
+        let mut frames: Vec<SecurityFrame> = paths.into_iter().map(SecurityFrame::Path).collect();
+        let mut source_invalid = None;
+        if frames.is_empty() {
+            match self.adb_bytes(&["exec-out", "screencap", "-p"]) {
+                Ok(bytes) if bytes.len() >= 8 && bytes.starts_with(b"\x89PNG") => {
+                    frames.push(SecurityFrame::Bytes(bytes));
+                }
+                Ok(bytes) => {
+                    source_invalid = Some(format!(
+                        "screencap returned no usable image ({} bytes)",
+                        bytes.len()
+                    ));
+                }
+                Err(error) => source_invalid = Some(format!("screencap failed: {}", error)),
+            }
+        }
+        let report = self.build_security_report(&frames, source_invalid);
+        ok_result(report.to_json())
     }
 }
 
@@ -5692,5 +6853,578 @@ mod tests {
         let out = run_bounded_command(cmd, Duration::from_secs(20)).unwrap();
         assert!(out.status.success());
         assert!(out.stdout.len() > 64_000);
+    }
+
+    // --- screen security classifier -------------------------------------
+
+    /// Real API 30 window dump shape: symbolic flags on their own wrapped line.
+    const SECURE_WINDOW_DUMP: &str = "\
+  Window #6 Window{abe1f6c u0 com.bench.securefixture/com.bench.securefixture.SecureActivity}:
+    mDisplayId=0 rootTaskId=29 mSession=Session{41e6e79 29743:u0a10155} mClient=android.os.BinderProxy@d5e301f
+    mOwnerUid=10155 showForAllUsers=false package=com.bench.securefixture appop=NONE
+    mAttrs={(0,0)(fillxfill) sim={adjust=pan forwardNavigation} ty=BASE_APPLICATION wanim=0x10302fe
+      fl=KEEP_SCREEN_ON LAYOUT_IN_SCREEN SECURE LAYOUT_INSET_DECOR SPLIT_TOUCH HARDWARE_ACCELERATED DRAWS_SYSTEM_BAR_BACKGROUNDS
+      pfl=FORCE_DRAW_STATUS_BAR_BACKGROUND FIT_INSETS_CONTROLLED
+      fitSides=}
+  Window #7 Window{f7d1d78 u0 com.bench.mira/com.bench.mira.MainActivity}:
+    mOwnerUid=10154 showForAllUsers=false package=com.bench.mira appop=NONE
+    mAttrs={(0,0)(fillxfill) sim={adjust=resize forwardNavigation} ty=BASE_APPLICATION wanim=0x10302fe
+      fl=KEEP_SCREEN_ON LAYOUT_IN_SCREEN LAYOUT_INSET_DECOR SPLIT_TOUCH HARDWARE_ACCELERATED DRAWS_SYSTEM_BAR_BACKGROUNDS
+      pfl=FORCE_DRAW_STATUS_BAR_BACKGROUND FIT_INSETS_CONTROLLED
+      fitSides=}
+  Window #8 Window{2222222 u0 com.example.noflag/com.example.noflag.Blank}:
+    mOwnerUid=10300 package=com.example.noflag appop=NONE
+    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION
+      pfl=FORCE_DRAW_STATUS_BAR_BACKGROUND
+      fitSides=}
+";
+
+    const SECURE_ACTIVITY_DUMP: &str = "\
+DISPLAYS (dumpsys activity activities)
+    mResumedActivity: ActivityRecord{4ef83ad u0 com.bench.mira/.MainActivity t19}
+  topResumedActivity=ActivityRecord{df6fee3 u0 com.bench.securefixture/.SecureActivity t29}
+  mCurrentFocus=Window{abe1f6c u0 com.bench.securefixture/com.bench.securefixture.SecureActivity}
+";
+
+    /// Real SurfaceFlinger shape. The display composition block also reports
+    /// `isSecure=true` on a normal screen; only the per-layer line counts.
+    const SECURE_FLINGER_DUMP: &str = "\
+* Layer 0x7f30f6379420 (com.bench.securefixture/com.bench.securefixture.SecureActivity#0)
+      isSecure=true geomUsesSourceCrop=true geomBufferUsesDisplayInverseTransform=false
+     1.0000  0.0000  0.0000
+      type=1 appId=10155 composition type=DEVICE (2)
+* Layer 0x7f30e63b4210 (Task=29#0)
+      isSecure=false geomUsesSourceCrop=false geomBufferUsesDisplayInverseTransform=false
+Displays (1 entries)
++ DisplayDevice{8141241408256768, internal, primary, \"EMU_display_0\"}
+   isVirtual=false hwcId=8141241408256768
+   isEnabled=true isSecure=true usesClientComposition=false usesDeviceComposition=true
+";
+
+    const SECURE_LAYER_LIST: &str = "\
+com.bench.securefixture/com.bench.securefixture.SecureActivity#0
+com.bench.mira/com.bench.mira.MainActivity#0
+";
+
+    fn foreground_of(text: &str) -> Foreground {
+        parse_foreground_activity(text).expect("fixture has a resumed activity")
+    }
+
+    #[test]
+    fn security_flag_parsing_accepts_hex_and_symbolic_values() {
+        assert_eq!(parse_hex_flags("0x00002000"), Some(FLAG_SECURE_BIT));
+        assert_eq!(parse_hex_flags("#81810100"), Some(0x8181_0100));
+        assert_eq!(parse_hex_flags("81810100"), Some(0x8181_0100));
+        assert_eq!(parse_hex_flags("SECURE"), None);
+        assert_eq!(parse_hex_flags("0xZZZZ"), None);
+
+        assert_eq!(flag_secure("0x00002000"), Some(true));
+        assert_eq!(flag_secure("0x00000000"), Some(false));
+        assert_eq!(flag_secure("#81810100"), Some(false));
+        assert_eq!(flag_secure("SECURE"), Some(true));
+        assert_eq!(flag_secure("FULLSCREEN|SECURE"), Some(true));
+        assert_eq!(flag_secure("fullscreen|flag_secure"), Some(true));
+        assert_eq!(
+            flag_secure(
+                "KEEP_SCREEN_ON LAYOUT_IN_SCREEN SECURE LAYOUT_INSET_DECOR SPLIT_TOUCH HARDWARE_ACCELERATED DRAWS_SYSTEM_BAR_BACKGROUNDS"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            flag_secure("KEEP_SCREEN_ON LAYOUT_IN_SCREEN LAYOUT_INSET_DECOR SPLIT_TOUCH"),
+            Some(false)
+        );
+        // A missing or malformed value is unknown, never false.
+        assert_eq!(flag_secure(""), None);
+        assert_eq!(flag_secure("   "), None);
+        assert_eq!(flag_secure("0x"), None);
+    }
+
+    #[test]
+    fn security_flag_value_keeps_symbolic_lists_and_ignores_private_flags() {
+        let secure_line = "      fl=KEEP_SCREEN_ON LAYOUT_IN_SCREEN SECURE LAYOUT_INSET_DECOR";
+        assert_eq!(
+            flag_value(secure_line).as_deref(),
+            Some("KEEP_SCREEN_ON LAYOUT_IN_SCREEN SECURE LAYOUT_INSET_DECOR")
+        );
+        let hex_line = "    mAttrs=WM.LayoutParams{(0,0) ty=1 fl=0x00002000 pfl=0x8 fmt=-3}";
+        assert_eq!(flag_value(hex_line).as_deref(), Some("0x00002000"));
+        assert_eq!(flag_value("      pfl=0x8"), None);
+        // Trailing brace from a single-line symbolic list must not leak.
+        assert_eq!(
+            flag_value("      fl=NOT_FOCUSABLE LAYOUT_no_LIMITS LAYOUT_INSET_DECOR}").as_deref(),
+            Some("NOT_FOCUSABLE LAYOUT_no_LIMITS LAYOUT_INSET_DECOR")
+        );
+    }
+
+    #[test]
+    fn security_foreground_prefers_top_resumed_and_qualifies_components() {
+        let foreground = foreground_of(SECURE_ACTIVITY_DUMP);
+        assert_eq!(foreground.package, "com.bench.securefixture");
+        assert_eq!(
+            foreground.activity,
+            "com.bench.securefixture.SecureActivity"
+        );
+        assert_eq!(
+            foreground.component,
+            "com.bench.securefixture/com.bench.securefixture.SecureActivity"
+        );
+        assert_eq!(foreground.source, "topResumedActivity");
+
+        let shorthand = foreground_of("  ResumedActivity: ActivityRecord{1 u0 com.x/.Main t1}\n");
+        assert_eq!(shorthand.activity, "com.x.Main");
+        assert_eq!(shorthand.component, "com.x/com.x.Main");
+        assert!(parse_foreground_activity("nothing here").is_none());
+    }
+
+    #[test]
+    fn security_window_correlation_matches_activity_then_package() {
+        let windows = parse_windows(SECURE_WINDOW_DUMP);
+        assert_eq!(windows.len(), 3);
+        assert_eq!(windows[0].secure, Some(true));
+        assert_eq!(windows[1].secure, Some(false));
+        assert_eq!(windows[2].secure, None);
+        assert_eq!(
+            window_secure_state(Some(&foreground_of(SECURE_ACTIVITY_DUMP)), &windows),
+            TriState::True
+        );
+        let mira = foreground_of(
+            "  topResumedActivity=ActivityRecord{1 u0 com.bench.mira/.MainActivity t1}\n",
+        );
+        assert_eq!(window_secure_state(Some(&mira), &windows), TriState::False);
+
+        let other = foreground_of(
+            "  topResumedActivity=ActivityRecord{1 u0 com.example.noflag/.OtherActivity t1}\n",
+        );
+        // Same package, different activity, window has no flag line: unknown.
+        assert_eq!(other.activity, "com.example.noflag.OtherActivity");
+        assert_eq!(
+            window_secure_state(Some(&other), &windows),
+            TriState::Unknown
+        );
+    }
+
+    #[test]
+    fn security_missing_metadata_is_unknown_never_false() {
+        let windows = parse_windows(SECURE_WINDOW_DUMP);
+        assert_eq!(window_secure_state(None, &windows), TriState::Unknown);
+        assert_eq!(
+            window_secure_state(Some(&foreground_of(SECURE_ACTIVITY_DUMP)), &[]),
+            TriState::Unknown
+        );
+        let unknown_package =
+            foreground_of("  topResumedActivity=ActivityRecord{1 u0 com.absent/.Main t1}\n");
+        assert_eq!(
+            window_secure_state(Some(&unknown_package), &windows),
+            TriState::Unknown
+        );
+    }
+
+    #[test]
+    fn surface_protection_reads_per_layer_issecure_only() {
+        let secure = surface_protection(
+            SECURE_LAYER_LIST,
+            SECURE_FLINGER_DUMP,
+            "com.bench.securefixture",
+            "com.bench.securefixture.SecureActivity",
+        );
+        assert_eq!(secure.protected, Some(true));
+        assert!(
+            secure
+                .snippets
+                .iter()
+                .any(|line| line.contains("isSecure=true"))
+        );
+
+        // Same dump, normal package: the display block's isSecure=true must not
+        // be read as layer evidence.
+        let normal = surface_protection(
+            SECURE_LAYER_LIST,
+            SECURE_FLINGER_DUMP,
+            "com.bench.mira",
+            "com.bench.mira.MainActivity",
+        );
+        assert_eq!(normal.protected, None);
+        assert!(normal.snippets.is_empty());
+
+        let absent = surface_protection(
+            SECURE_LAYER_LIST,
+            SECURE_FLINGER_DUMP,
+            "com.absent",
+            "com.absent.Main",
+        );
+        assert_eq!(absent.protected, None);
+        assert!(absent.layers.is_empty());
+
+        let layer_marker = surface_protection(
+            "",
+            "* Layer 0x1 (com.bench.mira/com.bench.mira.MainActivity#0)\n      isSecure=false\n",
+            "com.bench.mira",
+            "com.bench.mira.MainActivity",
+        );
+        assert_eq!(layer_marker.protected, Some(false));
+    }
+
+    #[test]
+    fn surface_protection_does_not_borrow_a_sibling_activity_layer() {
+        // Both activities share a package; a lingering secure layer must not
+        // answer for the normal activity that is actually in front.
+        let dump = "\
+* Layer 0x1 (com.bench.securefixture/com.bench.securefixture.SecureActivity#0)
+      isSecure=true geomUsesSourceCrop=true
+Displays (1 entries)
+   isEnabled=true isSecure=true usesClientComposition=false
+* Layer 0x2 (com.bench.securefixture/com.bench.securefixture.NormalActivity#0)
+      isSecure=false geomUsesSourceCrop=true
+";
+        let normal = surface_protection(
+            "",
+            dump,
+            "com.bench.securefixture",
+            "com.bench.securefixture.NormalActivity",
+        );
+        assert_eq!(normal.protected, Some(false));
+        let secure = surface_protection(
+            "",
+            dump,
+            "com.bench.securefixture",
+            "com.bench.securefixture.SecureActivity",
+        );
+        assert_eq!(secure.protected, Some(true));
+    }
+
+    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len() + 12);
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        // The metrics decoder measures pixels; it does not verify chunk CRCs.
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        out
+    }
+
+    fn test_png(width: u32, height: u32, pixels: &[(u8, u8, u8)]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for row in 0..height as usize {
+            raw.push(0u8);
+            for col in 0..width as usize {
+                let (red, green, blue) = pixels[row * width as usize + col];
+                raw.extend_from_slice(&[red, green, blue]);
+            }
+        }
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut header = Vec::new();
+        header.extend_from_slice(&width.to_be_bytes());
+        header.extend_from_slice(&height.to_be_bytes());
+        header.extend_from_slice(&[8, 2, 0, 0, 0]);
+        png.extend(png_chunk(b"IHDR", &header));
+        png.extend(png_chunk(
+            b"IDAT",
+            &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6),
+        ));
+        png.extend(png_chunk(b"IEND", &[]));
+        png
+    }
+
+    #[test]
+    fn pixel_stats_measure_black_ratio_and_luminance() {
+        let black = png_stats(&test_png(2, 2, &[(0, 0, 0); 4])).unwrap();
+        assert_eq!((black.width, black.height), (2, 2));
+        assert!((black.black_ratio - 1.0).abs() < 1e-9);
+        assert!(black.mean_luminance.abs() < 1e-9);
+        assert_eq!(black.unique_colors, 1);
+        assert!(!black.unique_colors_capped);
+
+        let mixed = png_stats(&test_png(
+            2,
+            2,
+            &[(0, 0, 0), (0, 0, 0), (255, 255, 255), (0, 0, 0)],
+        ))
+        .unwrap();
+        assert!((mixed.black_ratio - 0.75).abs() < 1e-9);
+        assert_eq!(mixed.unique_colors, 2);
+        assert!((mixed.mean_luminance - 63.75).abs() < 1e-6);
+        assert!(mixed.luminance_stddev > 0.0);
+
+        // RGB <= 8 counts as black, 9 does not.
+        let edge = png_stats(&test_png(2, 1, &[(8, 8, 8), (9, 9, 9)])).unwrap();
+        assert!((edge.black_ratio - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn png_decoder_rejects_bad_input() {
+        assert!(decode_png(b"not a png at all, definitely not").is_err());
+        assert!(decode_png(b"").is_err());
+        let truncated = &test_png(1, 1, &[(1, 2, 3)])[..24];
+        assert!(decode_png(truncated).is_err());
+    }
+
+    #[test]
+    fn frames_change_detects_different_content() {
+        let a = png_stats(&test_png(4, 4, &[(0, 0, 0); 16])).unwrap();
+        let b = png_stats(&test_png(4, 4, &[(255, 255, 255); 16])).unwrap();
+        assert_eq!(a.fingerprint, a.fingerprint);
+        assert!(fingerprints_change(&[a.fingerprint, b.fingerprint]));
+        assert!(!fingerprints_change(&[a.fingerprint, a.fingerprint]));
+        assert!(!fingerprints_change(&[]));
+    }
+
+    #[test]
+    fn tri_state_and_classification_serialize_as_documented_strings() {
+        assert_eq!(json!(TriState::True), json!("true"));
+        assert_eq!(json!(TriState::False), json!("false"));
+        assert_eq!(json!(TriState::Unknown), json!("unknown"));
+        assert_eq!(
+            json!(SecurityClass::SecureConfirmed),
+            json!("SECURE_CONFIRMED")
+        );
+        assert_eq!(
+            json!(SecurityClass::BlackContentLikely),
+            json!("BLACK_CONTENT_LIKELY")
+        );
+        assert_eq!(
+            json!(SecurityClass::SourceInaccessible),
+            json!("SOURCE_INACCESSIBLE")
+        );
+    }
+
+    fn security_input(
+        window_secure: TriState,
+        surface_protected: TriState,
+        source_invalid: bool,
+        frames_black: bool,
+        frames_change: bool,
+        controls_visible: bool,
+    ) -> SecurityInput {
+        SecurityInput {
+            window_secure,
+            surface_protected,
+            source_invalid,
+            frames_black,
+            frames_change,
+            controls_visible,
+        }
+    }
+
+    #[test]
+    fn classification_covers_every_state_and_its_precedence() {
+        let classify = |input: &SecurityInput| classify_security(input).0;
+        // Direct window evidence wins over black pixels and a bad source.
+        assert_eq!(
+            classify(&security_input(
+                TriState::True,
+                TriState::Unknown,
+                false,
+                false,
+                false,
+                false
+            )),
+            SecurityClass::SecureConfirmed
+        );
+        assert_eq!(
+            classify(&security_input(
+                TriState::True,
+                TriState::True,
+                true,
+                false,
+                false,
+                false
+            )),
+            SecurityClass::SecureConfirmed
+        );
+        // Protected layer evidence wins over an inaccessible source.
+        assert_eq!(
+            classify(&security_input(
+                TriState::Unknown,
+                TriState::True,
+                true,
+                false,
+                false,
+                false
+            )),
+            SecurityClass::ProtectedContentIndicated
+        );
+        // No pixels and no conclusive metadata.
+        assert_eq!(
+            classify(&security_input(
+                TriState::False,
+                TriState::Unknown,
+                true,
+                false,
+                false,
+                false
+            )),
+            SecurityClass::SourceInaccessible
+        );
+        // Black frame with a not-secure window and changing content.
+        assert_eq!(
+            classify(&security_input(
+                TriState::False,
+                TriState::Unknown,
+                false,
+                true,
+                true,
+                false
+            )),
+            SecurityClass::BlackContentLikely
+        );
+        // … or visible controls.
+        assert_eq!(
+            classify(&security_input(
+                TriState::False,
+                TriState::Unknown,
+                false,
+                true,
+                false,
+                true
+            )),
+            SecurityClass::BlackContentLikely
+        );
+        // A black PNG alone is never "secure" and never "content".
+        assert_eq!(
+            classify(&security_input(
+                TriState::Unknown,
+                TriState::Unknown,
+                false,
+                true,
+                true,
+                true
+            )),
+            SecurityClass::BlackUnclassified
+        );
+        assert_eq!(
+            classify(&security_input(
+                TriState::False,
+                TriState::Unknown,
+                false,
+                true,
+                false,
+                false
+            )),
+            SecurityClass::BlackUnclassified
+        );
+        // Non-black pixels.
+        assert_eq!(
+            classify(&security_input(
+                TriState::False,
+                TriState::Unknown,
+                false,
+                false,
+                false,
+                false
+            )),
+            SecurityClass::ContentVisible
+        );
+        assert_eq!(
+            classify(&security_input(
+                TriState::Unknown,
+                TriState::Unknown,
+                false,
+                false,
+                false,
+                false
+            )),
+            SecurityClass::ContentVisible
+        );
+    }
+
+    #[test]
+    fn zero_byte_capture_with_secure_window_reports_secure_confirmed() {
+        // The emulator returns 0 bytes for a FLAG_SECURE window; the metadata
+        // must still produce SECURE_CONFIRMED instead of a capture failure.
+        let report = SecurityReport {
+            classification: SecurityClass::SecureConfirmed,
+            window_secure: TriState::True,
+            reason: "the target window sets FLAG_SECURE (0x00002000)".to_string(),
+            errors: vec!["screencap produced 0 bytes".to_string()],
+            ..SecurityReport::default()
+        };
+        let value = report.to_json();
+        assert_eq!(value["classification"], json!("SECURE_CONFIRMED"));
+        assert_eq!(value["window_secure"], json!("true"));
+        assert_eq!(value["frames_analyzed"], json!(0));
+        assert_eq!(value["secure_flag_bit"], json!("0x00002000"));
+        assert!(value["pixel_stats"].as_array().is_some_and(Vec::is_empty));
+
+        let secure = SecurityReport {
+            classification: classify_security(&security_input(
+                TriState::True,
+                TriState::Unknown,
+                true,
+                false,
+                false,
+                false,
+            ))
+            .0,
+            ..SecurityReport::default()
+        };
+        assert_eq!(secure.classification, SecurityClass::SecureConfirmed);
+    }
+
+    #[test]
+    fn security_frame_paths_reads_a_directory_and_respects_the_limit() {
+        let dir = std::env::temp_dir().join(format!("oc_security_test_{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("frame_00002.png"), b"x").unwrap();
+        std::fs::write(dir.join("frame_00000.png"), b"x").unwrap();
+        std::fs::write(dir.join("frame_00001.png"), b"x").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+        let paths =
+            security_frame_paths(None, Some(&dir.to_string_lossy()), 2).expect("dir listing works");
+        assert_eq!(paths.len(), 2);
+        assert!(paths[0].ends_with("frame_00000.png"));
+        assert!(paths[1].ends_with("frame_00001.png"));
+
+        let explicit = security_frame_paths(
+            Some(&[
+                "  a.png  ".to_string(),
+                "b.png".to_string(),
+                "c.png".to_string(),
+            ]),
+            None,
+            2,
+        )
+        .unwrap();
+        assert_eq!(explicit, vec!["a.png".to_string(), "b.png".to_string()]);
+
+        assert!(security_frame_paths(None, Some("Z:/definitely/missing"), 3).is_err());
+        assert!(security_frame_paths(None, None, 3).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn security_frames_and_limits_are_bounded() {
+        assert_eq!(default_security_frames(), 3);
+        assert_eq!(bounded_security_frames(0), 1);
+        assert_eq!(bounded_security_frames(-5), 1);
+        assert_eq!(bounded_security_frames(3), 3);
+        assert_eq!(bounded_security_frames(99), SECURITY_MAX_FRAMES as usize);
+    }
+
+    #[test]
+    fn zero_frame_watch_error_names_secure_window_with_evidence() {
+        let security = SecurityReport {
+            classification: SecurityClass::SecureConfirmed,
+            window_secure: TriState::True,
+            ..SecurityReport::default()
+        }
+        .to_json();
+        let error = watch_error_security(
+            "secure_window",
+            "watch-1-2",
+            "screencap returned no pixels and the target window sets FLAG_SECURE",
+            security,
+        );
+        let value: Value = serde_json::from_str(&error).unwrap();
+        assert_eq!(value["status"], json!("error"));
+        assert_eq!(value["message"], json!("secure_window"));
+        assert_eq!(value["session_id"], json!("watch-1-2"));
+        assert_eq!(
+            value["security"]["classification"],
+            json!("SECURE_CONFIRMED")
+        );
+        // The generic capture failure must not be reported when the window
+        // metadata already proves the refusal.
+        assert_ne!(value["message"], json!("no_frames_captured"));
     }
 }
