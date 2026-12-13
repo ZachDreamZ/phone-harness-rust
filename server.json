@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.ZachDreamZ/phone-harness-rust",
   "title": "Phone Harness",
-  "description": "89-tool Rust MCP server for controlling Android devices over native ADB TCP, persistent shell pools, and fast view-hierarchy observation",
+  "description": "89-tool Rust MCP server for Android: native ADB TCP, persistent shell pool, 26x faster observe",
   "repository": {
     "url": "https://github.com/ZachDreamZ/phone-harness-rust",
     "source": "github"
