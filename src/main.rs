@@ -3769,7 +3769,9 @@ fn decode_png(bytes: &[u8]) -> Result<DecodedPng, String> {
             }
             b"PLTE" => {
                 palette = data
-                    .chunks_exact(3)
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
                     .map(|chunk| (chunk[0], chunk[1], chunk[2]))
                     .collect();
             }
@@ -3817,13 +3819,13 @@ fn decode_png(bytes: &[u8]) -> Result<DecodedPng, String> {
             }
         }
         4 => {
-            for chunk in pixels_raw.chunks_exact(2).take(pixels) {
+            for chunk in pixels_raw.as_chunks::<2>().0.iter().take(pixels) {
                 rgb.extend_from_slice(&[chunk[0], chunk[0], chunk[0]]);
             }
         }
         2 => rgb.extend_from_slice(&pixels_raw[..pixels * 3]),
         6 => {
-            for chunk in pixels_raw.chunks_exact(4).take(pixels) {
+            for chunk in pixels_raw.as_chunks::<4>().0.iter().take(pixels) {
                 rgb.extend_from_slice(&chunk[..3]);
             }
         }
@@ -3858,7 +3860,7 @@ fn pixel_stats(image: &DecodedPng) -> PixelStats {
     let mut capped = false;
     let mut block_sum = [0f64; 16];
     let mut block_count = [0u32; 16];
-    for (index, chunk) in image.rgb.chunks_exact(3).enumerate() {
+    for (index, chunk) in image.rgb.as_chunks::<3>().0.iter().enumerate() {
         let (red, green, blue) = (chunk[0], chunk[1], chunk[2]);
         if red <= BLACK_CHANNEL_MAX && green <= BLACK_CHANNEL_MAX && blue <= BLACK_CHANNEL_MAX {
             black += 1;

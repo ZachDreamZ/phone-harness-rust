@@ -105,9 +105,7 @@ pub fn decode_png_rgba(bytes: &[u8]) -> Result<RgbaImage, String> {
                 interlace = chunk[12];
             }
             b"PLTE" => {
-                for rgb in chunk.chunks_exact(3) {
-                    palette.push([rgb[0], rgb[1], rgb[2]]);
-                }
+                palette.extend_from_slice(chunk.as_chunks::<3>().0);
             }
             b"tRNS" => trns.extend_from_slice(chunk),
             b"IDAT" => idat.extend_from_slice(chunk),
