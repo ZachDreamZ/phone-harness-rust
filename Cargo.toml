@@ -1,8 +1,8 @@
 [package]
 name = "phone_harness_rust"
-version = "0.2.0"
+version = "1.0.0"
 edition = "2024"
-description = "40-tool Rust MCP server for controlling Android devices over ADB"
+description = "89-tool high-speed Rust MCP server for controlling Android devices over native ADB TCP"
 license = "MIT"
 repository = "https://github.com/ZachDreamZ/phone-harness-rust"
 readme = "README.md"
@@ -18,3 +18,10 @@ schemars = "1"
 regex = "1"
 base64 = "0.23"
 miniz_oxide = "0.8"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
