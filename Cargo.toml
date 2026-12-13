@@ -4,10 +4,13 @@ version = "1.0.0"
 edition = "2024"
 description = "89-tool high-speed Rust MCP server for controlling Android devices over native ADB TCP"
 license = "MIT"
+homepage = "https://github.com/ZachDreamZ/phone-harness-rust"
 repository = "https://github.com/ZachDreamZ/phone-harness-rust"
+documentation = "https://github.com/ZachDreamZ/phone-harness-rust/tree/main/docs"
 readme = "README.md"
 keywords = ["mcp", "android", "adb", "automation", "rust"]
 categories = ["command-line-utilities", "development-tools"]
+exclude = ["assets/", "tools/", "docs/", ".github/", "build.ps1"]
 
 [dependencies]
 rmcp = { version = "3.12.0", features = ["server", "macros", "transport-io", "schemars"] }

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Report
+    url: https://github.com/ZachDreamZ/phone-harness-rust/security/advisories/new
+    about: Privately report a security vulnerability through GitHub Security Advisories.
+  - name: Documentation & 89-Tool Reference
+    url: https://github.com/ZachDreamZ/phone-harness-rust/blob/main/docs/TOOLS.md
+    about: Browse all 89 MCP tools, architecture notes, and screen security docs.

@@ -1,4 +1,7 @@
 /target/
 *.mp4
 *.png.tmp
+*.obj
+*.pdb
+tools/assetgen/*.exe
 .DS_Store

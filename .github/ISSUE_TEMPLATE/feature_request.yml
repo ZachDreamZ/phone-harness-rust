@@ -1,0 +1,26 @@
+name: Feature Request
+description: Propose a new MCP tool, parser enhancement, or transport optimization.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Workflow Gap
+      description: What Android automation or inspection task is slow, unreliable, or missing today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Tool or Change
+      description: Describe the proposed MCP tool name, inputs, output schema, or transport behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Compatibility & Safety Notes
+      description: Does this require specific Android API levels, OEM behavior, or optional local binaries?
+    validations:
+      required: false

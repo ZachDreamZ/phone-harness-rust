@@ -1,0 +1,53 @@
+name: Bug Report
+description: Report a bug, parser mismatch, OEM quirk, or transport failure in Phone Harness.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for reporting an issue. Please include concrete device details and tool output so we can reproduce quickly.
+  - type: input
+    id: version
+    attributes:
+      label: Phone Harness Version
+      placeholder: "e.g., v1.0.0 (commit 56eaa66)"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Host OS & Android Device
+      placeholder: "e.g., Windows 11 x64, Huawei JLN-LX1 (Android 12, USB)"
+    validations:
+      required: true
+  - type: input
+    id: tool
+    attributes:
+      label: Affected MCP Tool(s)
+      placeholder: "e.g., phone_observe, phone_file_ops, phone_screen_security"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce & Input Arguments
+      description: Share the tool arguments and device state.
+      placeholder: |
+        1. Call `phone_observe` with `{"mode": "auto"}`
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Observed Output / Error
+      description: Paste sanitized JSON output (redact personal OTPs, phone numbers, or tokens).
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+    validations:
+      required: true

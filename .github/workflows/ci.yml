@@ -5,8 +5,13 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  verify:
+  rust:
+    name: Rust fmt, clippy, test & release build
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,3 +29,42 @@ jobs:
 
       - name: Test
         run: cargo test --all-targets
+
+      - name: Release build
+        run: cargo build --release
+
+  assetgen:
+    name: C++20 Direct2D assetgen build check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Compile tools/assetgen/assetgen.cpp
+        shell: cmd
+        run: cl /nologo /utf-8 /std:c++20 /EHsc /O2 /W4 tools\assetgen\assetgen.cpp /Fe:assetgen_ci.exe /link d2d1.lib dwrite.lib windowscodecs.lib ole32.lib
+
+  hygiene:
+    name: Zero-SVG repository policy check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify zero SVG files and zero SVG badge URLs
+        shell: pwsh
+        run: |
+          $svgs = Get-ChildItem -Recurse -File -Filter *.svg
+          if ($svgs) {
+            Write-Error "SVG files are disallowed: $($svgs.FullName -join ', ')"
+            exit 1
+          }
+          $refs = Select-String -Path README.md, CHANGELOG.md, CONTRIBUTING.md, SECURITY.md, docs\*.md, tools\assetgen\README.md -Pattern '\.svg|shields\.io'
+          if ($refs) {
+            Write-Error "SVG or shields.io references found:`n$($refs -join "`n")"
+            exit 1
+          }
+          Write-Host "Zero-SVG policy check passed."
