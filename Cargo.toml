@@ -1,10 +1,10 @@
 [package]
 name = "phone_harness_rust"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
+rust-version = "1.89"
 description = "89-tool high-speed Rust MCP server for controlling Android devices over native ADB TCP"
 license = "MIT"
-homepage = "https://github.com/ZachDreamZ/phone-harness-rust"
 repository = "https://github.com/ZachDreamZ/phone-harness-rust"
 documentation = "https://github.com/ZachDreamZ/phone-harness-rust/tree/main/docs"
 readme = "README.md"

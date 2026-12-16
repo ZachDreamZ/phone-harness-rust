@@ -45,6 +45,8 @@ fn mcp_diagnostics_distinguish_an_unreachable_daemon_from_an_empty_list() {
         }),
     );
     assert!(init["capabilities"]["tools"].is_object());
+    assert_eq!(init["serverInfo"]["name"], "phone-harness-rust");
+    assert_eq!(init["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
     let tools = request(2, "tools/list", json!({}));
     let mut call = |id, name: &str| -> Value {
         assert!(
@@ -67,6 +69,7 @@ fn mcp_diagnostics_distinguish_an_unreachable_daemon_from_an_empty_list() {
     );
     let health = call(4, "phone_health_check");
     assert_eq!(health["status"], "success");
+    assert_eq!(health["result"]["version"], init["serverInfo"]["version"]);
     assert_eq!(health["result"]["is_connected"], false);
     assert_eq!(health["result"]["device_id"], "MISSING");
     assert!(health["result"]["connection_error"].is_string());

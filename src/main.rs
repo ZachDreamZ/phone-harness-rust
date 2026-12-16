@@ -4615,7 +4615,10 @@ fn handle_cloud_action(action: CloudAction) -> String {
     }
 }
 
-#[tool_router(server_handler)]
+#[rmcp::tool_handler(name = "phone-harness-rust")]
+impl rmcp::ServerHandler for PhoneHarness {}
+
+#[tool_router]
 impl PhoneHarness {
     #[tool(
         description = "Check the selected ADB device. When is_connected is false, read connection_error for recovery steps. Hardware metadata is only returned for a reachable device."
