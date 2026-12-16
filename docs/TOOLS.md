@@ -36,7 +36,7 @@ Phone Harness registers **89 MCP tools** across **16 categories**. All 69 `v0.3.
 | `phone_find_elements` | **v1.0** | Query cached or freshly observed UI elements by `text`, `exact_text`, `desc`, `resource_id`, `class`, `regex`, `clickable`, `editable`, `scrollable`, or `enabled` |
 | `phone_ocr_screen` | v0.3 | OCR a screen with local Tesseract and return word-level bounding boxes (offline fallback when accessibility text is empty) |
 | `phone_assert_state` | v0.3 | Deterministically verify text and foreground-package assertions against the live UI tree |
-| `phone_health_check` | v0.3 | Return connection status, resolved serial, hardware metadata, transport health, and version diagnostics |
+| `phone_health_check` | v0.3 | Check the selected device against a fresh ADB listing and a read-only query. A successful diagnostic with `is_connected: false` includes `connection_error` and omits unavailable hardware metadata. |
 | `phone_benchmark` | **v1.0** | Run live non-destructive latency benchmarks across native ADB TCP, persistent shell, View Hierarchy, screencap, and optional `uiautomator` |
 
 ## 2. Waiting & Synchronization (4)
@@ -100,7 +100,7 @@ All touch/text/chord inputs check the sleep/lock screen gate before executing.
 
 | Tool | Since | Description |
 |---|:-:|---|
-| `phone_list_devices` | v0.3 | List connected ADB devices and states via fresh native `host:devices-l` TCP query |
+| `phone_list_devices` | v0.3 | List current ADB devices and states. The selected serial may be absent or offline. An empty list means ADB reported no devices. If both the TCP query and `adb devices -l` fail, the tool returns an error. |
 | `phone_list_apps` | v0.3 | List installed third-party packages (TTL-cached) |
 | `phone_list_packages` | **v1.0** | Search cached installed packages (third-party or system+user) with substring or regex filtering |
 | `phone_app_info` | **v1.0** | Inspect version, UID, running PIDs, launcher activity, APK path, and granted permissions by package or alias |

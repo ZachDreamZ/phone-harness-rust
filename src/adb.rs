@@ -43,14 +43,18 @@ static RESOLVED_ADB: OnceLock<String> = OnceLock::new();
 /// Spawn a `Command` with `CREATE_NO_WINDOW` on Windows so MCP servers never
 /// flash visible console/terminal windows.
 pub fn new_command(program: &str) -> Command {
-    let mut cmd = Command::new(program);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = Command::new(program);
         cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
     }
-    cmd
+    #[cfg(not(windows))]
+    {
+        Command::new(program)
+    }
 }
 
 /// Resolve the local `adb` binary path (respecting `PHONE_HARNESS_ADB` first,
@@ -134,6 +138,11 @@ pub struct ConnectedDevice {
     pub state: String,
     pub details: String,
     pub is_usb: bool,
+}
+
+pub enum DeviceLookup {
+    AllowCached,
+    Fresh,
 }
 
 /// File metadata returned by ADB `sync:STAT` or `sync:LIST`.
@@ -402,53 +411,55 @@ impl AdbClient {
     }
 
     /// Resolve a usable online serial, auto-healing stale/empty serials cleanly.
-    pub fn resolve_online_serial(&self, preferred: &str, pinned: bool) -> Result<String, String> {
-        let devices = self.list_devices_cached()?;
+    pub fn resolve_online_serial(
+        &self,
+        preferred: &str,
+        pinned: bool,
+        lookup: DeviceLookup,
+    ) -> Result<String, String> {
+        let devices = match lookup {
+            DeviceLookup::Fresh => self.list_devices_fresh()?,
+            DeviceLookup::AllowCached => {
+                let cached = self.list_devices_cached()?;
+                if cached
+                    .iter()
+                    .any(|d| d.state == "device" && (preferred.is_empty() || d.serial == preferred))
+                {
+                    cached
+                } else {
+                    // Refresh once before declaring a selected device missing or switching.
+                    self.list_devices_fresh()?
+                }
+            }
+        };
         let online: Vec<&ConnectedDevice> =
             devices.iter().filter(|d| d.state == "device").collect();
-
-        if !preferred.is_empty() {
-            if online.iter().any(|d| d.serial == preferred) {
-                return Ok(preferred.to_string());
-            }
-            // Refresh once before declaring missing/stale.
-            let fresh = self.list_devices_fresh()?;
-            let fresh_online: Vec<&ConnectedDevice> =
-                fresh.iter().filter(|d| d.state == "device").collect();
-            if fresh_online.iter().any(|d| d.serial == preferred) {
-                return Ok(preferred.to_string());
-            }
-            if !pinned && fresh_online.len() == 1 {
-                return Ok(fresh_online[0].serial.clone());
-            }
-            let avail: Vec<String> = fresh
-                .iter()
-                .map(|d| format!("{} ({})", d.serial, d.state))
-                .collect();
-            return Err(if avail.is_empty() {
-                format!(
-                    "device '{}' not found (no ADB devices connected)",
-                    preferred
-                )
-            } else {
-                format!(
-                    "device '{}' not found (available: {})",
-                    preferred,
-                    avail.join(", ")
-                )
-            });
+        if preferred.is_empty() && !online.is_empty() {
+            return Ok(pick_best_device(&online));
         }
-
-        if online.is_empty() {
-            let fresh = self.list_devices_fresh()?;
-            let fresh_online: Vec<&ConnectedDevice> =
-                fresh.iter().filter(|d| d.state == "device").collect();
-            if fresh_online.is_empty() {
-                return Err("no online ADB devices found".to_string());
-            }
-            return Ok(pick_best_device(&fresh_online));
+        if online.iter().any(|d| d.serial == preferred) {
+            return Ok(preferred.to_string());
         }
-        Ok(pick_best_device(&online))
+        if !pinned && online.len() == 1 {
+            return Ok(online[0].serial.clone());
+        }
+        if let Some(device) = devices.iter().find(|d| d.serial == preferred) {
+            return Err(format!("device '{preferred}' is {}", device.state));
+        }
+        let reason = if preferred.is_empty() {
+            "no online ADB devices found".to_string()
+        } else {
+            format!("device '{preferred}' not found")
+        };
+        if devices.is_empty() {
+            return Err(reason);
+        }
+        let available = devices
+            .iter()
+            .map(|d| format!("{} ({})", d.serial, d.state))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(format!("{reason} (available: {available})"))
     }
 
     /// Run a fast shell command using the persistent `exec:sh -c` worker pool.

@@ -3,7 +3,7 @@ mod image;
 mod parsers;
 mod xml;
 
-use crate::adb::{AdbClient, CachedProps, ShellOutput, adb_bin, new_command};
+use crate::adb::{AdbClient, CachedProps, DeviceLookup, ShellOutput, adb_bin, new_command};
 use crate::parsers::key_code;
 #[cfg(test)]
 use crate::xml::unescape_xml;
@@ -271,6 +271,10 @@ impl PhoneHarness {
     }
 
     fn resolve_serial(&self) -> Result<String, String> {
+        self.resolve_serial_with(DeviceLookup::AllowCached)
+    }
+
+    fn resolve_serial_with(&self, lookup: DeviceLookup) -> Result<String, String> {
         let pin = serial_pin();
         let (preferred, pinned) = match pin {
             Some(p) => (p, true),
@@ -279,7 +283,7 @@ impl PhoneHarness {
         let resolved = self
             .inner
             .adb_client
-            .resolve_online_serial(&preferred, pinned)?;
+            .resolve_online_serial(&preferred, pinned, lookup)?;
         if !pinned && resolved != preferred {
             self.set_serial(&resolved);
         }
@@ -1024,6 +1028,41 @@ impl PhoneHarness {
     fn screen_size(&self) -> (i32, i32) {
         let (w, h, _) = self.screen_metrics();
         (w, h)
+    }
+
+    fn device_health(&self) -> Result<Value, String> {
+        // A serial may still be cached after unplugging. Verify the selected transport
+        // with the existing read-only battery query before collecting other metadata.
+        let serial = self.resolve_serial_with(DeviceLookup::Fresh)?;
+        let battery = self.inner.adb_client.shell_fast(
+            &serial,
+            "dumpsys battery",
+            Duration::from_secs(20),
+        )?;
+        let props = self.device_props();
+        let (width, height, density) = self.screen_metrics();
+        let state = self.screen_state();
+        static BAT_RE: OnceLock<Regex> = OnceLock::new();
+        let bat_re = BAT_RE.get_or_init(|| Regex::new(r"level:\s*(\d+)").unwrap());
+        let level = bat_re
+            .captures(&battery.stdout)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().parse::<i32>().unwrap_or(-1))
+            .unwrap_or(-1);
+        Ok(json!({
+            "device_id": serial,
+            "model": props.model,
+            "manufacturer": props.manufacturer,
+            "os_version": props.android_version,
+            "sdk_int": props.sdk_int,
+            "abi": props.abi,
+            "screen_resolution": [width, height],
+            "screen_density_dpi": density,
+            "screen_awake": state.awake,
+            "screen_locked": state.locked,
+            "battery_level": level,
+            "is_connected": true,
+        }))
     }
 
     fn device_props(&self) -> CachedProps {
@@ -4578,59 +4617,39 @@ fn handle_cloud_action(action: CloudAction) -> String {
 
 #[tool_router(server_handler)]
 impl PhoneHarness {
-    #[tool(description = "Return connection status, hardware metadata, and diagnostics")]
+    #[tool(
+        description = "Check the selected ADB device. When is_connected is false, read connection_error for recovery steps. Hardware metadata is only returned for a reachable device."
+    )]
     async fn phone_health_check(&self) -> String {
-        let resolved = self.resolve_serial().ok();
-        let active = resolved.unwrap_or_else(|| self.current_serial());
-        let connected = !active.is_empty();
-        let serial = if connected {
-            active
-        } else {
-            "unspecified".to_string()
-        };
-        let props = self.device_props();
-        let (width, height, density) = self.screen_metrics();
-        let state = self.screen_state();
-        let battery = self.shell("dumpsys battery").unwrap_or_default();
-        static BAT_RE: OnceLock<Regex> = OnceLock::new();
-        let bat_re = BAT_RE.get_or_init(|| Regex::new(r"level:\s*(\d+)").unwrap());
-        let level = bat_re
-            .captures(&battery)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str().parse::<i32>().unwrap_or(-1))
-            .unwrap_or(-1);
-        ok_result(json!({
-            "device_id": serial,
-            "platform": "android",
-            "version": PHONE_HARNESS_VERSION,
-            "transport": "native_adb_tcp",
-            "model": props.model,
-            "manufacturer": props.manufacturer,
-            "os_version": props.android_version,
-            "sdk_int": props.sdk_int,
-            "abi": props.abi,
-            "screen_resolution": [width, height],
-            "screen_density_dpi": density,
-            "screen_awake": state.awake,
-            "screen_locked": state.locked,
-            "battery_level": level,
-            "is_connected": connected,
-            "tesseract_available": detect_tesseract().is_some(),
-            "transport_stats": self.inner.adb_client.stats.snapshot(),
-            "capabilities": [
-                "native_adb_tcp",
-                "persistent_shell_pool",
-                "parallel_shell",
-                "native_adb_sync",
-                "fast_view_hierarchy",
-                "uiautomator_dump",
-                "dom_diff",
-                "pure_rust_som_overlay",
-                "fast_screencap",
-                "adb_input",
-                "ocr_tesseract"
-            ]
-        }))
+        let mut health = self.device_health().unwrap_or_else(|reason| {
+            let selected = self.current_serial();
+            json!({
+                "device_id": if selected.is_empty() { "unspecified" } else { &selected },
+                "is_connected": false,
+                "connection_error": format!(
+                    "{reason}. Run adb devices -l and verify the intended device is connected, authorized and matches any configured serial."
+                )
+            })
+        });
+        health["platform"] = json!("android");
+        health["version"] = json!(PHONE_HARNESS_VERSION);
+        health["transport"] = json!("native_adb_tcp");
+        health["transport_stats"] = self.inner.adb_client.stats.snapshot();
+        health["tesseract_available"] = json!(detect_tesseract().is_some());
+        health["capabilities"] = json!([
+            "native_adb_tcp",
+            "persistent_shell_pool",
+            "parallel_shell",
+            "native_adb_sync",
+            "fast_view_hierarchy",
+            "uiautomator_dump",
+            "dom_diff",
+            "pure_rust_som_overlay",
+            "fast_screencap",
+            "adb_input",
+            "ocr_tesseract"
+        ]);
+        ok_result(health)
     }
 
     #[tool(description = "Observe the current phone screen and return a compact indexed DOM")]
@@ -6268,59 +6287,53 @@ impl PhoneHarness {
         )
     }
 
-    #[tool(description = "List connected ADB devices with their state via native ADB TCP")]
+    #[tool(
+        description = "List ADB devices and their states. The selected serial can be absent or offline. Use phone_health_check to confirm connectivity."
+    )]
     async fn phone_list_devices(&self) -> String {
         let selected = self.current_serial();
-        if let Ok(list) = self.inner.adb_client.list_devices_fresh() {
-            let devices: Vec<Value> = list
-                .iter()
-                .map(|d| {
-                    let model = d
-                        .details
-                        .split_whitespace()
-                        .find(|p| p.starts_with("model:"))
-                        .map(|p| &p[6..])
-                        .unwrap_or("");
-                    json!({
-                        "serial": d.serial,
-                        "state": d.state,
-                        "model": model,
-                        "transport": if d.is_usb { "usb" } else { "wifi" },
-                        "selected": selected == d.serial
-                    })
-                })
-                .collect();
-            return ok_result(json!({
-                "selected": selected,
-                "devices": devices,
-                "count": devices.len(),
-                "via_tcp": true
-            }));
-        }
-        let text = new_command(&adb_bin())
-            .arg("devices")
-            .arg("-l")
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-            .unwrap_or_default();
-        let mut devices = Vec::new();
-        for line in text.lines().skip(1) {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 2 {
-                devices.push(json!({
-                    "serial": parts[0],
-                    "state": parts[1],
-                    "model": parts.iter().find(|p| p.starts_with("model:")).map(|p| &p[6..]).unwrap_or(""),
-                    "transport": if parts[0].contains(':') && !line.contains("usb:") { "wifi" } else { "usb" },
-                    "selected": selected == parts[0]
-                }));
+        let (list, via_tcp) = match self.inner.adb_client.list_devices_fresh() {
+            Ok(list) => (list, true),
+            Err(tcp_error) => {
+                let failed = |cause: String| {
+                    error_result(&format!(
+                        "Cannot list ADB devices ({tcp_error}). adb devices -l failed ({cause}). Check the platform-tools installation and ADB server."
+                    ))
+                };
+                let output = match new_command(&adb_bin()).args(["devices", "-l"]).output() {
+                    Ok(out) if out.status.success() => out,
+                    Ok(out) => return failed(out.status.to_string()),
+                    Err(e) => return failed(e.to_string()),
+                };
+                (
+                    adb::parse_devices_l(&String::from_utf8_lossy(&output.stdout)),
+                    false,
+                )
             }
-        }
+        };
+        let devices: Vec<Value> = list
+            .iter()
+            .map(|d| {
+                let model = d
+                    .details
+                    .split_whitespace()
+                    .find(|p| p.starts_with("model:"))
+                    .map(|p| &p[6..])
+                    .unwrap_or("");
+                json!({
+                    "serial": d.serial,
+                    "state": d.state,
+                    "model": model,
+                    "transport": if d.is_usb { "usb" } else { "wifi" },
+                    "selected": selected == d.serial
+                })
+            })
+            .collect();
         ok_result(json!({
             "selected": selected,
             "devices": devices,
             "count": devices.len(),
-            "via_tcp": false
+            "via_tcp": via_tcp
         }))
     }
 
@@ -9529,6 +9542,50 @@ mod tests {
         harness.set_serial("emulator-5554");
         let switched = serial_pin().unwrap_or_else(|| "emulator-5554".to_string());
         assert_eq!(harness.current_serial(), switched);
+    }
+
+    #[tokio::test]
+    async fn health_rechecks_a_cached_device_and_skips_probes_after_disconnect() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        for state in ["", "offline", "unauthorized"] {
+            let mut harness = harness_with(Vec::new(), 0);
+            let serial = harness.current_serial();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let client = Arc::new(AdbClient::with_endpoint("127.0.0.1", port));
+            Arc::get_mut(&mut harness.inner).unwrap().adb_client = client.clone();
+            let online = format!("{serial}\tdevice\n");
+            let disconnected = if state.is_empty() {
+                String::new()
+            } else {
+                format!("{serial}\t{state}\n")
+            };
+            let server = thread::spawn(move || {
+                for listing in [online, disconnected] {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut request = [0; 18];
+                    stream.read_exact(&mut request).unwrap();
+                    assert_eq!(&request, b"000ehost:devices-l");
+                    write!(stream, "OKAY{:04x}{listing}", listing.len()).unwrap();
+                }
+            });
+
+            client.list_devices_fresh().unwrap();
+            let reply: Value = serde_json::from_str(&harness.phone_health_check().await).unwrap();
+            server.join().unwrap();
+            assert_eq!(reply["status"], "success");
+            let health = &reply["result"];
+            assert_eq!(health["device_id"], serial);
+            assert_eq!(health["is_connected"], false);
+            let reason = health["connection_error"].as_str().unwrap();
+            assert!(reason.contains("adb devices -l"));
+            assert!(reason.contains(if state.is_empty() { "not found" } else { state }));
+            assert!(health.get("screen_resolution").is_none());
+            assert!(health.get("screen_awake").is_none());
+            assert_eq!(health["transport_stats"]["tcp_calls"], 2);
+        }
     }
 
     #[test]
