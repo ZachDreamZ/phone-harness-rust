@@ -4,6 +4,18 @@ All notable changes to `phone-harness-rust` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-16
+
+### Fixed
+- `phone_health_check` now verifies a fresh ADB listing and a read-only device query. Disconnected devices return `is_connected: false` and a `connection_error` without placeholder hardware data.
+- `phone_list_devices` distinguishes a successful empty listing from a failed native query and CLI fallback.
+- MCP initialization now identifies `phone-harness-rust` and reports the package version. All 89 tool names and input schemas are unchanged.
+- The Windows MCP bundle resolves its executable relative to the installation folder, including paths with spaces.
+- Non-Windows builds pass strict Clippy while Windows subprocesses retain `CREATE_NO_WINDOW`.
+
+### Changed
+- Documented the Rust 1.89 minimum required by the existing locked dependencies and updated the source installation command to use the release tag.
+
 ## [1.0.0] - 2026-12-13
 
 ### Added
@@ -40,5 +52,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **OCR & Semantic Helpers**: `phone_ocr_screen`, opt-in `ocr_fallback` on `phone_observe`, wireless lifecycle (`phone_pair`, `phone_connect`, `phone_use`, `phone_forget`), semantic scrolling (`phone_scroll_until`, `phone_scroll_collect`), and `phone_wait_stable`.
 - **Official MCP Registry Metadata**: `server.json` and prebuilt `.mcpb` bundle distribution.
 
+[1.0.1]: https://github.com/ZachDreamZ/phone-harness-rust/releases/tag/v1.0.1
 [1.0.0]: https://github.com/ZachDreamZ/phone-harness-rust/releases/tag/v1.0.0
 [0.3.0]: https://github.com/ZachDreamZ/phone-harness-rust/releases/tag/v0.3.0

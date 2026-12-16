@@ -5,7 +5,7 @@
 | Version | Supported |
 |---|---|
 | `1.0.x` | Yes |
-| `< 1.0.0` | No — please upgrade to `v1.0.0` |
+| `< 1.0.0` | No — please upgrade to `v1.0.1` |
 
 ## Security Boundaries & Threat Model
 

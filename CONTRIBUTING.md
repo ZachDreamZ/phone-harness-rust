@@ -13,7 +13,7 @@ Contributions are welcome — from bug reports and Android OEM parser fixes to n
 ## Development Setup
 
 ### Prerequisites
-- Rust `1.88+` (Edition 2024) with `rustfmt` and `clippy`
+- Rust `1.89+` (Edition 2024) with `rustfmt` and `clippy`
 - On Windows: Visual Studio C++ Build Tools + Windows 10/11 SDK (`kernel32.lib`, `dbghelp.lib`)
 - Android Platform Tools (`adb`) and an authorized USB or wireless Android device for live integration tests
 

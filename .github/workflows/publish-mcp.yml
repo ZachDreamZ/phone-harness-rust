@@ -14,11 +14,32 @@ jobs:
     name: Publish server.json via GitHub OIDC
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check the published bundle against server.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(jq -er .version server.json)
+          tag="v$version"
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
+            test "$GITHUB_REF_NAME" = "$tag"
+          fi
+          bundle=phone-harness-rust.mcpb
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$bundle"
+          test "$(jq -er '.packages[0].identifier' server.json)" = "$url"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$bundle"
+          echo "$(jq -er '.packages[0].fileSha256' server.json)  $bundle" | sha256sum --check
+          test "$(unzip -p "$bundle" manifest.json | jq -er .version)" = "$version"
 
       - name: Install mcp-publisher
         run: |
-          curl -fsSL https://github.com/modelcontextprotocol/registry/releases/download/v1.8.26/mcp-publisher_linux_amd64.tar.gz | tar -xz mcp-publisher
+          curl -fsSL https://github.com/modelcontextprotocol/registry/releases/download/v1.8.26/mcp-publisher_linux_amd64.tar.gz -o publisher.tar.gz
+          echo '0236fbded8db89b856ac1497158895350e29343e57d6106647ee30cd570af2e6  publisher.tar.gz' | sha256sum --check
+          tar -xzf publisher.tar.gz mcp-publisher
           chmod +x mcp-publisher
 
       - name: Validate server.json
@@ -28,3 +49,19 @@ jobs:
         run: |
           ./mcp-publisher login github-oidc
           ./mcp-publisher publish
+
+      - name: Verify the public MCP Registry record
+        run: |
+          set -euo pipefail
+          name=$(jq -r '.name | @uri' server.json)
+          version=$(jq -r .version server.json)
+          curl -fsSL --retry 6 --retry-delay 5 --retry-all-errors \
+            "https://registry.modelcontextprotocol.io/v0.1/servers/$name/versions/$version" -o published.json
+          jq -e --slurpfile expected server.json '
+            .server as $actual | $expected[0] as $wanted |
+            $actual.name == $wanted.name and
+            $actual.version == $wanted.version and
+            $actual.packages[0].identifier == $wanted.packages[0].identifier and
+            $actual.packages[0].fileSha256 == $wanted.packages[0].fileSha256
+          ' published.json
+          jq '.server | {name, version, packages}' published.json

@@ -6,7 +6,7 @@
 
 **A high-speed, single-binary Rust MCP server for controlling real Android devices over native ADB TCP.**
 
-[Release v1.0.0](https://github.com/ZachDreamZ/phone-harness-rust/releases/tag/v1.0.0) · [Architecture](docs/ARCHITECTURE.md) · [89-Tool Reference](docs/TOOLS.md) · [Screen Security](docs/SCREEN_SECURITY.md) · [Changelog](CHANGELOG.md) · [MCP Registry](https://registry.modelcontextprotocol.io/?search=phone-harness-rust)
+[Release v1.0.1](https://github.com/ZachDreamZ/phone-harness-rust/releases/tag/v1.0.1) · [Architecture](docs/ARCHITECTURE.md) · [89-Tool Reference](docs/TOOLS.md) · [Screen Security](docs/SCREEN_SECURITY.md) · [Changelog](CHANGELOG.md) · [MCP Registry](https://registry.modelcontextprotocol.io/?search=phone-harness-rust)
 
 </div>
 
@@ -27,7 +27,7 @@
 - **Pure-Rust PNG & Set-of-Marks pipeline** — built on `miniz_oxide` alone (zero image-crate bloat): bilinear `max_width` downscaling (**64.5% smaller** vision payloads), rectangular cropping, crisp Set-of-Marks numbered bounding boxes (`include_som: true`), and 16x16 perceptual visual diffing.
 - **89 MCP tools across 16 categories** — fused `phone_act_and_observe`, multi-criteria `phone_find_elements`, `phone_tap_ocr`, structured notifications & SMS with automatic OTP/currency extraction, `phone_device_info`, `phone_file_ops`, `phone_port_forward`/`reverse`, `phone_media_control`, trace replay, and app crawl QA.
 - **Safety-first & evidence-bound** — generation-gated index taps prevent stale clicks, sleep/lock gates block blind input, and `phone_screen_security` evaluates `dumpsys` metadata before pixels without root or `FLAG_SECURE` bypasses.
-- **Single `4.66 MiB` stripped binary** — compiled with Rust 2024 + `rmcp 3.12` + thin LTO, zero Python or Node runtime required for core automation.
+- **Single stripped binary** — compiled with Rust 2024 + `rmcp 3.12` + thin LTO, zero Python or Node runtime required for core automation.
 
 ---
 
@@ -81,10 +81,10 @@ Phone Harness splits cleanly into five focused Rust modules (`src/main.rs`, `src
 
 ### Download Prebuilt Release
 
-- **MCPB bundle (one-click)**: download `phone-harness-rust.mcpb` from [GitHub Releases (`v1.0.0`)](https://github.com/ZachDreamZ/phone-harness-rust/releases/tag/v1.0.0).
-- **Windows x86_64 binary**: download `phone_harness_rust-windows-x86_64.exe` and verify against `SHA256SUMS.txt` on the [release page](https://github.com/ZachDreamZ/phone-harness-rust/releases/tag/v1.0.0).
+- **MCPB bundle (one-click)**: download `phone-harness-rust.mcpb` from [GitHub Releases (`v1.0.1`)](https://github.com/ZachDreamZ/phone-harness-rust/releases/tag/v1.0.1).
+- **Windows x86_64 binary**: download `phone_harness_rust-windows-x86_64.exe` and verify against `SHA256SUMS.txt` on the [release page](https://github.com/ZachDreamZ/phone-harness-rust/releases/tag/v1.0.1).
 - **Official MCP Registry**: [`io.github.ZachDreamZ/phone-harness-rust`](https://registry.modelcontextprotocol.io/?search=phone-harness-rust).
-- **Cargo**: `cargo install phone_harness_rust`.
+- **Cargo** — `cargo install --git https://github.com/ZachDreamZ/phone-harness-rust --tag v1.0.1 --locked`.
 
 ### Configure Your MCP Client
 
@@ -148,7 +148,7 @@ command = "D:\\path\\to\\phone_harness_rust.exe"
 
 ### Build from Source
 
-Requires Rust `1.88+` (edition `2024`). On Windows MSVC, install Visual Studio C++ Build Tools and the Windows SDK (`kernel32.lib`, `dbghelp.lib`):
+Requires Rust `1.89+` (edition `2024`). On Windows MSVC, install Visual Studio C++ Build Tools and the Windows SDK (`kernel32.lib`, `dbghelp.lib`):
 
 ```powershell
 # Standard Cargo build
@@ -167,6 +167,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
 ---
 
 ## Quickstart Agent Loop
+
+After restarting the MCP client, call `phone_list_devices` and `phone_health_check`. Version `1.0.1` reports `phone-harness-rust` in the MCP handshake. Check `result.is_connected` before using device metadata. If it is false, follow `result.connection_error` and check the selected serial with `adb devices -l`.
 
 1. **Observe in ~275 ms** — call `phone_observe_fast` (or `phone_observe` with `mode: "auto"`, `diff_only: true`) to get compact indexed elements (`[1]`, `[2]`, …) and an `observation_generation` token.
 2. **Act + Observe in one round-trip** — call `phone_act_and_observe` (`action: "tap" | "type" | "swipe" | "key" | "open_app" | ...`) to execute, wait for settle, and receive the updated DOM diff immediately.
