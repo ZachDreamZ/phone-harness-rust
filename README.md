@@ -1,14 +1,21 @@
 <div align="center">
 
-<img src="assets/banner.png" alt="Phone Harness v1.0.0 — 89-tool Rust MCP server for real Android devices" width="100%">
+<img src="assets/banner.png" alt="Phone Harness — 89-tool Rust MCP server for real Android devices" width="100%">
 
 <br>
 
-**A high-speed, single-binary Rust MCP server for controlling real Android devices over native ADB TCP.**
+Control real Android devices from an MCP client. This Rust server connects over ADB to inspect screens, interact with apps and verify changes.
 
 [Release v1.0.1](https://github.com/ZachDreamZ/phone-harness-rust/releases/tag/v1.0.1) · [Architecture](docs/ARCHITECTURE.md) · [89-Tool Reference](docs/TOOLS.md) · [Screen Security](docs/SCREEN_SECURITY.md) · [Changelog](CHANGELOG.md) · [MCP Registry](https://registry.modelcontextprotocol.io/?search=phone-harness-rust)
 
 </div>
+
+## First run
+
+[Installation](#installation) · [Agent loop](#quickstart-agent-loop) · [Benchmarks](#measured-benchmarks)
+
+1. **Set up.** Install the [MCP bundle](https://github.com/ZachDreamZ/phone-harness-rust/releases) in a compatible client, enable USB debugging and approve the computer on your phone. Restart the client.
+2. **Try it.** Call `phone_list_devices`, then `phone_health_check`. Once `result.is_connected` is true, call `phone_observe_fast` to inspect the current screen without tapping anything.
 
 ---
 
